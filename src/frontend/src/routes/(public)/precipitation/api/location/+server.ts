@@ -22,7 +22,8 @@ async function selectLocation(lat: number, lng: number) {
 	try {
 		const possiblePaths = [
 			process.env.PRECIP_DB_PATH,
-			join(process.cwd(), 'build/client/abfluss/assets/precip_db/augur.sqlite'), // adapter-node + paths.base
+			join(process.cwd(), 'build/client/assets/precip_db/augur.sqlite'), // adapter-node, root base
+			join(process.cwd(), 'build/client/abfluss/assets/precip_db/augur.sqlite'), // existing mount from the /abfluss base
 			join(process.cwd(), 'static/assets/precip_db/augur.sqlite'), // vite dev
 			join(process.cwd(), 'src/frontend/static/assets/precip_db/augur.sqlite') // monorepo root
 		].filter((path): path is string => Boolean(path));
