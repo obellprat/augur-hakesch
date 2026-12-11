@@ -14,7 +14,6 @@
 	import type { Action } from 'svelte/action';
 
 	import { env } from '$env/dynamic/public';
-	import proj4 from 'proj4';
 	//import Apexchart from '$lib/apexchart.svelte';
 
 	type Chart = {
@@ -740,7 +739,7 @@
 		};
 		return item[fieldMap[selectedClimateScenario]];
 	}
-	let isFetchingHades = $state(false);
+	let isFetchingPrecipitation = $state(false);
 
 	// Reactive state for IDF parameters
 	let pLow1h = $state(Number(data.project.IDF_Parameters?.P_low_1h) || 0);
@@ -2025,49 +2024,16 @@
 		checkAllGroups();
 	}
 
-	// Coordinate conversion from EPSG:2056 (Swiss CH1903+ / LV95) to WGS84 lat/lon
-	function convertEPSG2056ToWGS84(easting: number, northing: number): { lat: number; lon: number } {
-		// Define EPSG:2056 projection if not already defined
-		if (!proj4.defs('EPSG:2056')) {
-			proj4.defs(
-				'EPSG:2056',
-				'+proj=somerc +lat_0=46.95240555555556 +lon_0=7.439583333333333 +k_0=1 +x_0=2600000 +y_0=1200000 +ellps=bessel +towgs84=674.374,15.056,405.346,0,0,0,0 +units=m +no_defs'
-			);
-		}
-
-		// Convert from EPSG:2056 to WGS84 (EPSG:4326)
-		// proj4 returns [lon, lat] for EPSG:4326
-		const [lon, lat] = proj4('EPSG:2056', 'EPSG:4326', [easting, northing]);
-
-		return { lat, lon };
-	}
-
-	async function fetchHadesValues() {
-		if (!data.project.Point) {
-			toast.push($_('page.discharge.calculation.hadesValuesNoCoordinates'), {
-				theme: {
-					'--toastColor': 'white',
-					'--toastBackground': 'darkred'
-				},
-				initial: 0
-			});
-			return;
-		}
-
-		isFetchingHades = true;
+	async function fetchPrecipitationValues() {
+		const projectId = data.project.id;
+		let errorKey = 'page.discharge.calculation.precipitationLookupError';
+		isFetchingPrecipitation = true;
 
 		try {
-			// Convert coordinates from EPSG:2056 to lat/lon
-			const { lat, lon } = convertEPSG2056ToWGS84(
-				data.project.Point.easting,
-				data.project.Point.northing
-			);
-
-			// Fetch precipitation data from the API
+			const query = new URLSearchParams({ ProjectId: projectId });
 			const response = await fetch(
-				`${env.PUBLIC_HAKESCH_API_PATH}/netcdf/precipitation?lon=${lon}&lat=${lat}`,
+				`${env.PUBLIC_HAKESCH_API_PATH}/discharge/idf-precipitation?${query}`,
 				{
-					method: 'GET',
 					headers: {
 						Authorization: 'Bearer ' + data.session.access_token
 					}
@@ -2075,30 +2041,47 @@
 			);
 
 			if (!response.ok) {
-				throw new Error(`HTTP error! status: ${response.status}`);
+				if (response.status === 422) {
+					errorKey = 'page.discharge.calculation.precipitationUnavailable';
+				}
+				throw new Error(`Precipitation lookup returned HTTP ${response.status}`);
 			}
 
-			const precipitationData = await response.json();
+			const { P_low_1h, P_low_24h, P_high_1h, P_high_24h, rp_low, rp_high } =
+				(await response.json()) ?? {};
+			if (
+				![P_low_1h, P_low_24h, P_high_1h, P_high_24h].every(
+					(value) => Number.isFinite(value) && value > 0
+				) ||
+				rp_low !== 30 ||
+				rp_high !== 100
+			) {
+				errorKey = 'page.discharge.calculation.precipitationUnavailable';
+				throw new Error('Precipitation lookup returned incomplete or invalid IDF values');
+			}
+			if (data.project.id !== projectId) return;
 
-			// Extract the 50% probability values (median) for the IDF parameters
-			const data10y60m = precipitationData.data['10_years_60_minutes'];
-			const data10y24h = precipitationData.data['10_years_24h'];
-			const data30y60m = precipitationData.data['30_years_60_minutes'];
-			const data30y24h = precipitationData.data['30_years_24h'];
-			const data100y60m = precipitationData.data['100_years_60_minutes'];
-			const data100y24h = precipitationData.data['100_years_24h'];
+			const hasExistingValues =
+				[pLow1h, pLow24h, pHigh1h, pHigh24h].some(
+					(value) => Number.isFinite(value) && value !== 0
+				) ||
+				rpLow !== rp_low ||
+				rpHigh !== rp_high;
+			if (
+				hasExistingValues &&
+				!window.confirm($_('page.discharge.calculation.confirmReplacePrecipitation'))
+			) {
+				return;
+			}
 
-			// Fill in the form values using reactive state
-			pLow1h = Math.round(Math.round(data30y60m.probability_levels['50%'] * 100) / 100);
-			pHigh1h = Math.round(Math.round(data100y60m.probability_levels['50%'] * 100) / 100);
-			pLow24h = Math.round(Math.round(data30y24h.probability_levels['50%'] * 100) / 100);
-			pHigh24h = Math.round(Math.round(data100y24h.probability_levels['50%'] * 100) / 100);
+			pLow1h = P_low_1h;
+			pLow24h = P_low_24h;
+			pHigh1h = P_high_1h;
+			pHigh24h = P_high_24h;
+			rpLow = rp_low;
+			rpHigh = rp_high;
 
-			// Set return periods
-			rpLow = 30;
-			rpHigh = 100;
-
-			toast.push($_('page.discharge.calculation.hadesValuesSuccess'), {
+			toast.push($_('page.discharge.calculation.precipitationLookupSuccess'), {
 				theme: {
 					'--toastColor': 'mintcream',
 					'--toastBackground': 'rgba(72,187,120,0.9)',
@@ -2106,22 +2089,17 @@
 				}
 			});
 		} catch (error) {
-			console.error('Error fetching HADES values:', error);
-			toast.push(
-				'<h3 style="padding:5;">' +
-					$_('page.discharge.calculation.hadesValuesError') +
-					'</h3>' +
-					(error instanceof Error ? error.message : String(error)),
-				{
-					theme: {
-						'--toastColor': 'white',
-						'--toastBackground': 'darkred'
-					},
-					initial: 0
-				}
-			);
+			if (data.project.id !== projectId) return;
+			console.error('Error fetching precipitation values:', error);
+			toast.push($_(errorKey), {
+				theme: {
+					'--toastColor': 'white',
+					'--toastBackground': 'darkred'
+				},
+				initial: 0
+			});
 		} finally {
-			isFetchingHades = false;
+			isFetchingPrecipitation = false;
 		}
 	}
 
@@ -2468,18 +2446,19 @@
 						<div class="d-flex align-items-center gap-2 mt-3 mb-3">
 							<button
 								type="button"
-								class="btn btn-secondary" 
-								onclick={fetchHadesValues} data-umami-event="fetch-hades-values-button"
-								disabled={isFetchingHades}
+								class="btn btn-secondary"
+								onclick={fetchPrecipitationValues}
+								data-umami-event="fetch-precipitation-values-button"
+								disabled={isFetchingPrecipitation || isBulkSaving}
 							>
-								{#if isFetchingHades}
+								{#if isFetchingPrecipitation}
 									<span
 										class="spinner-border spinner-border-sm me-2"
 										role="status"
 										aria-hidden="true"
 									></span>
 								{/if}
-								{$_('page.discharge.calculation.hadesValues')}
+								{$_('page.discharge.calculation.autofillPrecipitation')}
 							</button>
 						</div>
 						<div class="row g-2 py-2 align-items-end">
