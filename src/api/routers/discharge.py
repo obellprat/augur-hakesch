@@ -1,3 +1,8 @@
+import json
+from math import isfinite
+from typing import Literal
+from uuid import uuid4
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from helpers.prisma import prisma
@@ -6,14 +11,109 @@ from prisma.models import User
 from celery import chain, group
 from celery.result import AsyncResult
 import pandas as pd
+from rasterio.errors import RasterioError
 
 from calculations.discharge import construct_idf_curve, modifizierte_fliesszeit, prepare_discharge_hydroparameters, koella, clark_wsl_modified
-from calculations.nam import nam, extract_dem
+from calculations.nam import nam, extract_dem, load_global_nam_inputs
 from calculations.curvenumbers import get_curve_numbers
 from calculations.orchestration import launch_group
+from calculations.terrain import global_geodata_dir
 
 router = APIRouter(prefix="/discharge",
     tags=["discharge"],)
+
+CLARK_ZONE_PARAMETERS = {
+    "Atyp 1": {'V0_20': 20, 'WSV': 10, 'psi': 0.45, 'alpha': 82},
+    "Atyp 2": {'V0_20': 25, 'WSV': 20, 'psi': 0.35, 'alpha': 76},
+    "Atyp 3": {'V0_20': 35, 'WSV': 30, 'psi': 0.15,  'alpha': 63.5},
+    "Atyp 4": {'V0_20': 45,   'WSV': 45, 'psi': 0.1,   'alpha': 54},
+    "Atyp 5": {'V0_20': 50, 'WSV': 60, 'psi': 0.05, 'alpha': 42},
+    "Siedl.typ 1": {'V0_20': 30, 'WSV': 20, 'psi': 0.3, 'alpha': 80},
+    "Siedl.typ 2": {'V0_20': 30, 'WSV': 20, 'psi': 0.3, 'alpha': 80},
+    "Siedl.typ 3": {'V0_20': 30, 'WSV': 20, 'psi': 0.3, 'alpha': 80},
+}
+
+
+class GlobalGeodataUnavailable(HTTPException):
+    pass
+
+
+def _is_global_project(project):
+    return (
+        project.Point.crs == "EPSG:4326"
+        or global_geodata_dir(project.userId, project.id).is_dir()
+    )
+
+
+def _require_swiss_geodata(project):
+    if _is_global_project(project):
+        raise GlobalGeodataUnavailable(
+            status_code=409, detail="This calculation path is not available for global projects"
+        )
+
+
+def _require_global_calculation_inputs(
+    project, *, modified_flow_time=False, koella=False, clark_wsl=False, nam=False,
+):
+    if not _is_global_project(project):
+        return
+    point = project.Point
+    terrain_dir = global_geodata_dir(project.userId, project.id)
+    expected_point = {"easting": point.easting, "northing": point.northing, "crs": "EPSG:4326"}
+    try:
+        source_point = json.loads(project.catchment_geojson).get("source_point")
+    except (ValueError, AttributeError):
+        source_point = None
+    if (
+        point.crs != "EPSG:4326" or project.isozones_running or source_point != expected_point
+        or not (terrain_dir / "catchment.geojson").is_file()
+    ):
+        raise GlobalGeodataUnavailable(
+            status_code=409, detail="Generate Global Geodata for the current project point first"
+        )
+
+    if clark_wsl and not (terrain_dir / "isozones_cog.tif").is_file():
+        raise GlobalGeodataUnavailable(status_code=409, detail="Generate global isozones before running Clark-WSL")
+
+    metrics = [project.catchment_area]
+    if modified_flow_time or nam:
+        metrics.extend([project.channel_length, project.delta_h])
+    if koella:
+        metrics.append(project.cummulative_channel_length)
+    if any(not isfinite(value) or value <= 0 for value in metrics):
+        raise GlobalGeodataUnavailable(
+            status_code=409, detail="Global Geodata does not provide the metrics required by the selected methods"
+        )
+
+
+def _clark_fractions(project, calculation):
+    fractions = [{"typ": fraction.ZoneParameterTyp, "pct": fraction.pct} for fraction in calculation.Fractions]
+    if project.Point.crs == "EPSG:4326" and (
+        not fractions
+        or any(not isfinite(f["pct"]) or f["pct"] < 0 for f in fractions)
+        or not any(f["pct"] > 0 for f in fractions)
+        or any(f["pct"] > 0 and f["typ"] not in CLARK_ZONE_PARAMETERS for f in fractions)
+    ):
+        raise GlobalGeodataUnavailable(
+            status_code=409, detail="Configure valid runoff type fractions before running global Clark-WSL"
+        )
+    return fractions
+
+
+def _require_global_nam_inputs(project, calculations):
+    if any(calculation.use_own_soil_data for calculation in calculations):
+        raise GlobalGeodataUnavailable(
+            status_code=409, detail="Global NAM currently requires HYSOGs soil data",
+        )
+    try:
+        load_global_nam_inputs(project.id, project.userId, project.Point.easting, project.Point.northing)
+    except ValueError as error:
+        raise GlobalGeodataUnavailable(status_code=409, detail=str(error)) from error
+    except (OSError, RasterioError) as error:
+        raise GlobalGeodataUnavailable(
+            status_code=409, detail="Global NAM requires the project DEM, travel times, isozones and HYSOGs data",
+        ) from error
+
 
 @router.get("/calculate_project")
 def get_calculate_project(ProjectId:str, user: User = Depends(get_user)):
@@ -50,6 +150,16 @@ def get_calculate_project(ProjectId:str, user: User = Depends(get_user)):
             }
         )
 
+        global_project = _is_global_project(project)
+        if global_project:
+            if not (project.Mod_Fliesszeit or project.Koella or project.ClarkWSL or project.NAM):
+                raise GlobalGeodataUnavailable(status_code=409, detail="Configure a supported discharge method first")
+            _require_global_calculation_inputs(
+                project, modified_flow_time=bool(project.Mod_Fliesszeit),
+                koella=bool(project.Koella), clark_wsl=bool(project.ClarkWSL), nam=bool(project.NAM),
+            )
+            if project.NAM:
+                _require_global_nam_inputs(project, project.NAM)
         doDoTasks = []
 
         # Climate scenarios to calculate
@@ -73,6 +183,7 @@ def get_calculate_project(ProjectId:str, user: User = Depends(get_user)):
                     mod_fliesszeit.id,
                     project_easting=project.Point.easting,
                     project_northing=project.Point.northing,
+                    point_crs=project.Point.crs,
                     climate_scenario=scenario
                 ))
 
@@ -93,26 +204,13 @@ def get_calculate_project(ProjectId:str, user: User = Depends(get_user)):
                     koella_obj.id,
                     project_easting=project.Point.easting,
                     project_northing=project.Point.northing,
+                    point_crs=project.Point.crs,
                     climate_scenario=scenario
                 ))
 
-                # TODO: get zone parameters from DB
-                zone_parameters = {
-                "Atyp 1": {'V0_20': 20, 'WSV': 10, 'psi': 0.45, 'alpha': 82},
-                "Atyp 2": {'V0_20': 25, 'WSV': 20, 'psi': 0.35, 'alpha': 76},
-                "Atyp 3": {'V0_20': 35, 'WSV': 30, 'psi': 0.15,  'alpha': 63.5},
-                "Atyp 4": {'V0_20': 45,   'WSV': 45, 'psi': 0.1,   'alpha': 54},
-                "Atyp 5": {'V0_20': 50, 'WSV': 60, 'psi': 0.05, 'alpha': 42},
-                "Siedl.typ 1": {'V0_20': 30, 'WSV': 20, 'psi': 0.3, 'alpha': 80},
-                "Siedl.typ 2": {'V0_20': 30, 'WSV': 20, 'psi': 0.3, 'alpha': 80},
-                "Siedl.typ 3": {'V0_20': 30, 'WSV': 20, 'psi': 0.3, 'alpha': 80},
-            }
 
         for clark_wsl_obj in project.ClarkWSL:
-            fractions_dict = [
-                {"typ": f.ZoneParameterTyp, "pct": f.pct}
-                for f in clark_wsl_obj.Fractions
-            ]
+            fractions_dict = _clark_fractions(project, clark_wsl_obj)
             for scenario in climate_scenarios:
                 doDoTasks.append(clark_wsl_modified.s(
                     P_low_1h=project.IDF_Parameters.P_low_1h,
@@ -121,7 +219,7 @@ def get_calculate_project(ProjectId:str, user: User = Depends(get_user)):
                     P_high_24h=project.IDF_Parameters.P_high_24h,
                     rp_low=project.IDF_Parameters.rp_low,
                     rp_high=project.IDF_Parameters.rp_high,
-                    discharge_types_parameters=zone_parameters,
+                    discharge_types_parameters=CLARK_ZONE_PARAMETERS,
                     x=clark_wsl_obj.Annuality.number,
                     fractions_dict=fractions_dict,
                     clark_wsl=clark_wsl_obj.id,
@@ -132,7 +230,8 @@ def get_calculate_project(ProjectId:str, user: User = Depends(get_user)):
                     climate_scenario=scenario,
                     intensity_fn=None,
                     dt=clark_wsl_obj.dt,
-                    pixel_area_m2=clark_wsl_obj.pixel_area_m2
+                    pixel_area_m2=clark_wsl_obj.pixel_area_m2,
+                    point_crs=project.Point.crs,
                 ))
 
         for nam_obj in project.NAM:
@@ -158,14 +257,18 @@ def get_calculate_project(ProjectId:str, user: User = Depends(get_user)):
                     routing_method=nam_obj.routing_method,
                     readiness_to_drain=nam_obj.readiness_to_drain,
                     discharge_point=(project.Point.easting, project.Point.northing),
-                    discharge_point_crs="EPSG:2056",
+                    discharge_point_crs=project.Point.crs,
                     project_easting=project.Point.easting,
                     project_northing=project.Point.northing,
+                    point_crs=project.Point.crs,
                     climate_scenario=scenario,
                     debug=False
                 ))
 
         if len(doDoTasks) > 0:
+            if global_project:
+                task = launch_group.delay(doDoTasks)
+                return JSONResponse({"task_id": task.id})
             own_soil = project.NAM[0].use_own_soil_data if len(project.NAM) > 0 else True
             prerequisites = chain(
                 extract_dem.si(project.id, user.id),
@@ -174,6 +277,8 @@ def get_calculate_project(ProjectId:str, user: User = Depends(get_user)):
             task = chain(prerequisites, launch_group.si(doDoTasks)).apply_async()
             return JSONResponse({"task_id": task.id})
 
+    except GlobalGeodataUnavailable:
+        raise
     except Exception as e:
         # Handle missing user scenario
         err = type(e).__name__
@@ -202,6 +307,7 @@ def get_modifizierte_fliesszeit(ProjectId:str, ModFliesszeitId: int, user: User 
             }
         )
 
+        _require_global_calculation_inputs(project, modified_flow_time=True)
         modFliesszeit = next((x for x in project.Mod_Fliesszeit if x.id == ModFliesszeitId), None)
         
         # Climate scenarios to calculate
@@ -225,12 +331,15 @@ def get_modifizierte_fliesszeit(ProjectId:str, ModFliesszeitId: int, user: User 
                 modFliesszeit.id,
                 project_easting=project.Point.easting,
                 project_northing=project.Point.northing,
+                point_crs=project.Point.crs,
                 climate_scenario=scenario
             ))
         
         task = group(doDoTasks).apply_async()
         task.save()
         return JSONResponse({"task_id": task.id}) 
+    except GlobalGeodataUnavailable:
+        raise
     except:
         # Handle missing user scenario
         raise HTTPException(
@@ -257,6 +366,7 @@ def get_koella(ProjectId:str, KoellaId: int, user: User = Depends(get_user)):
             }
         )
 
+        _require_global_calculation_inputs(project, koella=True)
         koella_obj = next((x for x in project.Koella if x.id == KoellaId), None)
         
         # Climate scenarios to calculate
@@ -279,12 +389,15 @@ def get_koella(ProjectId:str, KoellaId: int, user: User = Depends(get_user)):
                 koella_obj.id,
                 project_easting=project.Point.easting,
                 project_northing=project.Point.northing,
+                point_crs=project.Point.crs,
                 climate_scenario=scenario
             ))
         
         task = group(doDoTasks).apply_async()
         task.save()
         return JSONResponse({"task_id": task.id}) 
+    except GlobalGeodataUnavailable:
+        raise
     except:
         # Handle missing user scenario
         raise HTTPException(
@@ -325,24 +438,9 @@ def get_clark_wsl(ProjectId:str, ClarkWSLId: int, user: User = Depends(get_user)
             }
         )
 
-        # TODO: get zone parameters from DB
-        zone_parameters = {
-                "Atyp 1": {'V0_20': 20, 'WSV': 10, 'psi': 0.45, 'alpha': 82},
-                "Atyp 2": {'V0_20': 25, 'WSV': 20, 'psi': 0.35, 'alpha': 76},
-                "Atyp 3": {'V0_20': 35, 'WSV': 30, 'psi': 0.15,  'alpha': 63.5},
-                "Atyp 4": {'V0_20': 45,   'WSV': 45, 'psi': 0.1,   'alpha': 54},
-                "Atyp 5": {'V0_20': 50, 'WSV': 60, 'psi': 0.05, 'alpha': 42},
-                "Siedl.typ 1": {'V0_20': 30, 'WSV': 20, 'psi': 0.3, 'alpha': 80},
-                "Siedl.typ 2": {'V0_20': 30, 'WSV': 20, 'psi': 0.3, 'alpha': 80},
-                "Siedl.typ 3": {'V0_20': 30, 'WSV': 20, 'psi': 0.3, 'alpha': 80},
-            }
-
+        _require_global_calculation_inputs(project, clark_wsl=True)
         clark_wsl_obj = next((x for x in project.ClarkWSL if x.id == ClarkWSLId), None)
-
-        fractions_dict = [
-            {"typ": f.ZoneParameterTyp, "pct": f.pct}
-            for f in clark_wsl_obj.Fractions
-        ]
+        fractions_dict = _clark_fractions(project, clark_wsl_obj)
 
         # Climate scenarios to calculate
         climate_scenarios = ["current", "1_5_degree", "2_degree", "3_degree"]
@@ -356,7 +454,7 @@ def get_clark_wsl(ProjectId:str, ClarkWSLId: int, user: User = Depends(get_user)
                 P_high_24h=project.IDF_Parameters.P_high_24h,
                 rp_low=project.IDF_Parameters.rp_low,
                 rp_high=project.IDF_Parameters.rp_high,
-                discharge_types_parameters=zone_parameters,
+                discharge_types_parameters=CLARK_ZONE_PARAMETERS,
                 x=clark_wsl_obj.Annuality.number,
                 fractions_dict=fractions_dict,
                 clark_wsl=clark_wsl_obj.id,
@@ -367,12 +465,15 @@ def get_clark_wsl(ProjectId:str, ClarkWSLId: int, user: User = Depends(get_user)
                 climate_scenario=scenario,
                 intensity_fn=None,
                 dt=clark_wsl_obj.dt,
-                pixel_area_m2=clark_wsl_obj.pixel_area_m2
+                pixel_area_m2=clark_wsl_obj.pixel_area_m2,
+                point_crs=project.Point.crs,
             ))
         
         task = group(doDoTasks).apply_async()
         task.save()
         return JSONResponse({"task_id": task.id})
+    except GlobalGeodataUnavailable:
+        raise
     except:
         # Handle missing user scenario
         raise HTTPException(
@@ -401,6 +502,9 @@ def get_nam(ProjectId:str, NAMId: int, user: User = Depends(get_user)):
                 'Point': True
             }
         )
+        global_project = _is_global_project(project)
+        if global_project:
+            _require_global_calculation_inputs(project, nam=True)
         nam_obj = next((x for x in project.NAM if x.id == NAMId), None)
         
         if nam_obj is None:
@@ -408,6 +512,9 @@ def get_nam(ProjectId:str, NAMId: int, user: User = Depends(get_user)):
                 status_code=404,
                 detail=f"NAM with ID {NAMId} not found in project {ProjectId}"
             )
+
+        if global_project:
+            _require_global_nam_inputs(project, [nam_obj])
 
         # Climate scenarios to calculate
         climate_scenarios = ["current", "1_5_degree", "2_degree", "3_degree"]
@@ -435,13 +542,17 @@ def get_nam(ProjectId:str, NAMId: int, user: User = Depends(get_user)):
                 routing_method=nam_obj.routing_method,
                 readiness_to_drain=nam_obj.readiness_to_drain,
                 discharge_point=(project.Point.easting, project.Point.northing),
-                discharge_point_crs="EPSG:2056",
+                discharge_point_crs=project.Point.crs,
                 project_easting=project.Point.easting,
                 project_northing=project.Point.northing,
+                point_crs=project.Point.crs,
                 climate_scenario=scenario,
                 debug=True
             ))
         
+        if global_project:
+            task = launch_group.delay(doDoTasks)
+            return JSONResponse({"task_id": task.id})
         prerequisites = chain(
             extract_dem.si(project.id, user.id),
             get_curve_numbers.si(project.id, user.id, "bek", nam_obj.use_own_soil_data),
@@ -449,6 +560,8 @@ def get_nam(ProjectId:str, NAMId: int, user: User = Depends(get_user)):
         task = chain(prerequisites, launch_group.si(doDoTasks)).apply_async()
         return JSONResponse({"task_id": task.id})
 
+    except GlobalGeodataUnavailable:
+        raise
     except Exception as e:
         # Handle missing user scenario
         err = type(e).__name__
@@ -465,11 +578,15 @@ def get_curve_numbers_endpoint(ProjectId:str, user: User = Depends(get_user), so
             where={
                 'userId': user.id,
                 'id': ProjectId
-            }
+            },
+            include={"Point": True}
         )
         
+        _require_swiss_geodata(project)
         task = get_curve_numbers.delay(project.id, user.id, soil_data_source, own_soil)
         return JSONResponse({"task_id": task.id})
+    except GlobalGeodataUnavailable:
+        raise
     except:
         raise HTTPException(
             status_code=404,
@@ -477,7 +594,10 @@ def get_curve_numbers_endpoint(ProjectId:str, user: User = Depends(get_user), so
         )
 
 @router.get("/prepare_discharge_hydroparameters")
-async def get_prepare_discharge_hydroparametersisozones(ProjectId:str, user: User = Depends(get_user)):
+async def get_prepare_discharge_hydroparametersisozones(
+    ProjectId: str, user: User = Depends(get_user),
+    point_crs: Literal["EPSG:2056", "EPSG:4326"] | None = None,
+):
     try:
         project =  prisma.project.find_unique_or_raise(
             where = {
@@ -494,6 +614,48 @@ async def get_prepare_discharge_hydroparametersisozones(ProjectId:str, user: Use
                 return JSONResponse(
                     {"task_id": project.isozones_taskid, "existing_task": True}
                 )
+        point = project.Point
+        requested_crs = point_crs or point.crs
+        if requested_crs == "EPSG:4326":
+            longitude, latitude = point.easting, point.northing
+            if not -180 <= longitude <= 180 or not -80 <= latitude <= 84:
+                raise HTTPException(status_code=422, detail="Project point is outside WGS84 UTM coverage")
+            if point.crs != requested_crs:
+                # The original global endpoint accepted degree coordinates before Point stored a CRS.
+                changed = prisma.point.update_many(
+                    where={"id": point.id, "crs": point.crs, "easting": longitude, "northing": latitude},
+                    data={"crs": requested_crs},
+                )
+                if not changed:
+                    raise HTTPException(status_code=409, detail="Project point changed. Retry the request.")
+            task_id = str(uuid4())
+            where = {"id": project.id, "userId": user.id}
+            updated = prisma.project.update_many(
+                where={
+                    **where,
+                    "isozones_running": project.isozones_running,
+                    "isozones_taskid": project.isozones_taskid,
+                },
+                data={"isozones_running": True, "isozones_taskid": task_id},
+            )
+            if not updated:
+                raise HTTPException(status_code=409, detail="Project Geodata state changed. Retry the request.")
+            try:
+                prepare_discharge_hydroparameters.apply_async(
+                    args=(project.id, user.id, longitude, latitude),
+                    kwargs={"point_crs": requested_crs},
+                    task_id=task_id,
+                )
+            except Exception as error:
+                prisma.project.update_many(
+                    where={**where, "isozones_taskid": task_id},
+                    data={"isozones_running": False, "isozones_taskid": project.isozones_taskid},
+                )
+                raise HTTPException(status_code=503, detail="Unable to queue Geodata") from error
+            return JSONResponse({"task_id": task_id, "existing_task": False})
+
+        if _is_global_project(project):
+            raise HTTPException(status_code=422, detail="Project Geodata requires its stored WGS84 CRS")
         task = prepare_discharge_hydroparameters.delay(project.id, user.id, project.Point.easting, project.Point.northing)
         prisma.project.update(
             where = {
@@ -505,6 +667,8 @@ async def get_prepare_discharge_hydroparametersisozones(ProjectId:str, user: Use
             },
             )
         return JSONResponse({"task_id": task.id, "existing_task": False})
+    except HTTPException:
+        raise
     except:
         # Handle missing user scenario
         raise HTTPException(
@@ -519,11 +683,15 @@ def get_extract_dem(ProjectId:str, user: User = Depends(get_user)):
             where={
                 'userId': user.id,
                 'id': ProjectId
-            }
+            },
+            include={"Point": True}
         )
         
+        _require_swiss_geodata(project)
         task = extract_dem.delay(project.id, user.id)
         return JSONResponse({"task_id": task.id})
+    except GlobalGeodataUnavailable:
+        raise
     except:
         raise HTTPException(
             status_code=404,

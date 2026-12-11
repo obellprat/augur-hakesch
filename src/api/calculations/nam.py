@@ -3,17 +3,92 @@ import builtins
 import numpy as np
 import os
 from datetime import datetime
-from calculations.curvenumbers import get_curve_numbers
+from dataclasses import dataclass
+from calculations.curvenumbers import get_curve_numbers, global_curve_numbers
 from calculations.calculations import app
+from calculations.terrain import global_geodata_dir
 import json
 from shapely import ops
 from shapely.geometry import shape
 import requests
 import rasterio
-from rasterio.features import rasterize
+from rasterio.features import geometry_mask, rasterize
+from rasterio.warp import Resampling, reproject, transform, transform_bounds, transform_geom
 import pyproj
 
 from calculations.discharge import construct_idf_curve, connect_prisma_with_retry
+
+
+@dataclass
+class GlobalNAMInputs:
+    curve_numbers: np.ndarray
+    isozones: np.ndarray
+    dem: np.ndarray
+    travel_times: np.ndarray
+    crs: rasterio.crs.CRS
+    affine: rasterio.Affine
+    outlet: tuple[int, int]
+
+
+def load_global_nam_inputs(project_id, user_id, longitude, latitude):
+    directory = global_geodata_dir(user_id, project_id)
+    metadata = json.loads((directory / "catchment.geojson").read_text())
+    if metadata.get("source_point") != {
+        "easting": longitude, "northing": latitude, "crs": "EPSG:4326",
+    } or not metadata.get("snapped_outlet"):
+        raise ValueError("Regenerate Global Geodata to record the snapped NAM outlet")
+
+    with rasterio.open(directory / "isozones_cog.tif") as grid:
+        crs, affine = grid.crs, grid.transform
+        # NAM uses pixel distances in a square grid, with sizes in metres.
+        if (
+            not crs or not crs.is_projected or crs.linear_units_factor[1] != 1
+            or not np.isfinite(affine.a) or affine.a <= 0
+            or affine.a != -affine.e or affine.b != 0 or affine.d != 0
+        ):
+            raise ValueError("Global NAM requires a projected raster with square cells in metres")
+        geometries = [
+            transform_geom("EPSG:4326", crs, feature["geometry"])
+            for feature in metadata["features"]
+        ]
+        mask = geometry_mask(geometries, grid.shape, affine, invert=True)
+        lon, lat = metadata["snapped_outlet"]
+        xs, ys = transform("EPSG:4326", crs, [lon], [lat])
+        # PySheds snap_to_mask stores the affine coordinate at the pixel origin.
+        row, col = grid.index(xs[0], ys[0], op=round)
+        if not (0 <= row < grid.height and 0 <= col < grid.width and mask[row, col]):
+            raise ValueError("The snapped Global Geodata outlet is outside the NAM catchment")
+        zones = grid.read(1, masked=True).astype(np.float32).filled(np.nan)
+
+        with rasterio.open(directory / "time_values.tif") as times:
+            if (times.crs, times.transform, times.shape) != (crs, affine, grid.shape):
+                raise ValueError("Global travel times do not match the isozones grid")
+            travel_times = times.read(1, masked=True).astype(np.float32).filled(np.nan)
+        routed = mask.copy()
+        routed[row, col] = False  # The Geodata writer leaves zero travel time at the outlet as NoData.
+        if (
+            not routed.any()
+            or not np.all(np.isfinite(zones[routed]) & (zones[routed] > 0))
+            or not np.all(np.isfinite(travel_times[routed]) & (travel_times[routed] > 0))
+        ):
+            raise ValueError("Global isozones and travel times must cover the NAM catchment")
+
+        with rasterio.open(directory / "dem.tif") as source:
+            dem = np.full(grid.shape, np.nan, dtype=np.float32)
+            reproject(
+                rasterio.band(source, 1), dem, dst_crs=crs, dst_transform=affine,
+                dst_nodata=np.nan, resampling=Resampling.bilinear,
+            )
+        if not np.isfinite(dem[mask]).all():
+            raise ValueError("Global DEM does not cover the NAM catchment")
+        bounds = transform_bounds(crs, "EPSG:4326", *grid.bounds)
+        cn = global_curve_numbers(bounds, grid, mask)
+
+    return GlobalNAMInputs(
+        cn, np.where(mask, zones, np.nan), np.where(mask, dem, np.nan),
+        np.where(mask, travel_times, np.nan), crs, affine, (row, col),
+    )
+
 
 def geographic_to_raster_coords(lon, lat, transform, shape):
     """
@@ -118,6 +193,7 @@ def nam(self,
     cc_degree: float = 0.0,
     climate_scenario: str = "current",  # Climate scenario: "current", "1_5_degree", "2_degree", "3_degree", "4_degree"
     debug: bool = True,
+    *, point_crs="EPSG:2056",
 ):
     """
     NAM (Nedbør-Afstrømnings-Model) calculation based on distributed curve numbers and travel times.
@@ -184,7 +260,7 @@ def nam(self,
     try:
         if project_easting is not None and project_northing is not None:
             from calculations.discharge import _project_to_wgs84, _load_cc_factor_simple    
-            lon, lat = _project_to_wgs84(project_easting, project_northing)
+            lon, lat = _project_to_wgs84(project_easting, project_northing, point_crs)
             #cc_factor = _load_cc_factor(lon, lat, cc_degree)
             cc_factor = _load_cc_factor_simple(cc_degree)
     except Exception:
@@ -207,7 +283,13 @@ def nam(self,
     pixel_area_m2 = 25  # Default cell area [m²] (5x5 m)
     
     # 1. Load curve number raster and isozones raster
-    if project_id and user_id:
+    if point_crs == "EPSG:4326":
+        inputs = load_global_nam_inputs(project_id, user_id, project_easting, project_northing)
+        cn_data, cn_transform, cn_crs = inputs.curve_numbers, inputs.affine, inputs.crs
+        isozone_data, dem_data, time_values_data = inputs.isozones, inputs.dem, inputs.travel_times
+        pixel_area_m2 = abs(cn_transform.a * cn_transform.e)
+        discharge_point, discharge_point_crs = inputs.outlet, "raster"
+    elif project_id and user_id:
         try:
 
             # Regenerate curve number raster and dem raster
@@ -576,8 +658,11 @@ def nam(self,
 
     # Find the storm center based on the selected mode
     if storm_center_mode == "user_point":
-        # Use user-provided discharge point coordinates
-        center_row, center_col = parse_discharge_point(discharge_point, discharge_point_crs, cn_transform, cn_data.shape)
+        if point_crs == "EPSG:4326":
+            xs, ys = transform("EPSG:4326", cn_crs, [project_easting], [project_northing])
+            center_row, center_col = geographic_to_raster_coords(xs[0], ys[0], cn_transform, cn_data.shape)
+        else:
+            center_row, center_col = parse_discharge_point(discharge_point, discharge_point_crs, cn_transform, cn_data.shape)
         
         if center_row is not None and center_col is not None:
             print(f"Storm center at user-provided coordinates: ({center_row}, {center_col})")
@@ -588,6 +673,8 @@ def nam(self,
             center_row = int(np.mean(valid_indices[0]))
             center_col = int(np.mean(valid_indices[1]))
             print(f"Storm center at catchment centroid: ({center_row}, {center_col})")
+    elif storm_center_mode == "discharge_point" and point_crs == "EPSG:4326":
+        center_row, center_col = discharge_point
     elif storm_center_mode == "discharge_point":
         # Find the discharge point (lowest isozone = zone 0)
         discharge_mask = (isozone_data == 0) & valid_mask
@@ -1307,6 +1394,7 @@ def nam(self,
     Pe_final = HQ * dt * 60 / (np.sum(valid_mask) * pixel_area_m2 / 1000)  # Average Pe for reporting
     # 7. Update database
     prisma = None
+    prisma = None
     try:
         prisma = connect_prisma_with_retry()
         
@@ -1386,6 +1474,8 @@ def nam(self,
     except Exception as e:
         print(f"Error updating NAM results: {e}")
         print(traceback.format_exc())
+        if point_crs == "EPSG:4326":
+            raise
     finally:
         if prisma is not None:
             try:

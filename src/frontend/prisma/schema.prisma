@@ -55,6 +55,7 @@ model Point {
   id       Int       @id @default(autoincrement())
   northing Float
   easting  Float
+  crs      String    @default("EPSG:2056")
   Project  Project[]
 }
 
