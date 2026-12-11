@@ -11,9 +11,13 @@ from prisma.models import User
 from celery import chain, group
 from celery.result import AsyncResult
 import pandas as pd
+import requests
 from rasterio.errors import RasterioError
 
-from calculations.discharge import construct_idf_curve, modifizierte_fliesszeit, prepare_discharge_hydroparameters, koella, clark_wsl_modified
+from calculations.discharge import (
+    _project_to_wgs84, clark_wsl_modified, construct_idf_curve, koella,
+    modifizierte_fliesszeit, prepare_discharge_hydroparameters,
+)
 from calculations.nam import nam, extract_dem, load_global_nam_inputs
 from calculations.curvenumbers import get_curve_numbers
 from calculations.orchestration import launch_group
@@ -21,6 +25,8 @@ from calculations.terrain import global_geodata_dir
 
 router = APIRouter(prefix="/discharge",
     tags=["discharge"],)
+
+AUGUR_PRECIPITATION_URL = "https://augur.world/precipitation/api/location"
 
 CLARK_ZONE_PARAMETERS = {
     "Atyp 1": {'V0_20': 20, 'WSV': 10, 'psi': 0.45, 'alpha': 82},
@@ -113,6 +119,49 @@ def _require_global_nam_inputs(project, calculations):
         raise GlobalGeodataUnavailable(
             status_code=409, detail="Global NAM requires the project DEM, travel times, isozones and HYSOGs data",
         ) from error
+
+
+@router.get("/idf-precipitation")
+def get_idf_precipitation(ProjectId: str, user: User = Depends(get_user)):
+    project = prisma.project.find_unique(where={"id": ProjectId, "userId": user.id}, include={"Point": True})
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    point = project.Point
+    if point.crs not in {"EPSG:2056", "EPSG:4326"}:
+        raise HTTPException(status_code=422, detail="Unsupported project coordinate system")
+    lon, lat = _project_to_wgs84(point.easting, point.northing, point.crs)
+    if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+        raise HTTPException(status_code=422, detail="Invalid project coordinates")
+
+    try:
+        response = requests.get(AUGUR_PRECIPITATION_URL, params={"lng": lon, "lat": lat}, timeout=(3, 10))
+        response.raise_for_status()
+        rainfall = response.json()
+    except (requests.RequestException, ValueError) as error:
+        raise HTTPException(status_code=502, detail="Augur Precipitation API is unavailable") from error
+
+    try:
+        # The API repeats the present baseline in each projection horizon.
+        baseline = rainfall["period"]["2030"]["years"]
+        p30 = baseline["30"]["present"]
+        p100 = baseline["100"]["present"]
+    except (KeyError, TypeError):
+        p30 = p100 = None
+    if (
+        any(type(value) not in (int, float) or not isfinite(value) or value <= 0 for value in (p30, p100))
+        or p100 < p30
+    ):
+        raise HTTPException(status_code=422, detail="Valid 30- and 100-year rainfall is unavailable for this location")
+
+    return {
+        "P_low_1h": p30 / 3,
+        "P_high_1h": p100 / 3,
+        "P_low_24h": p30,
+        "P_high_24h": p100,
+        "rp_low": 30,
+        "rp_high": 100,
+    }
 
 
 @router.get("/calculate_project")
