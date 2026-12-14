@@ -1,4 +1,5 @@
 import json
+import os
 from math import isfinite
 from typing import Literal
 from uuid import uuid4
@@ -26,7 +27,9 @@ from calculations.terrain import global_geodata_dir
 router = APIRouter(prefix="/discharge",
     tags=["discharge"],)
 
-AUGUR_PRECIPITATION_URL = "https://augur.world/precipitation/api/location"
+# The view service of the same stack serves this route from its mounted precipitation DB,
+# so no request leaves the Docker network or passes the public Nginx (Basic Auth, base path).
+DEFAULT_PRECIPITATION_URL = "http://view:3000/precipitation/api/location"
 
 CLARK_ZONE_PARAMETERS = {
     "Atyp 1": {'V0_20': 20, 'WSV': 10, 'psi': 0.45, 'alpha': 82},
@@ -135,7 +138,8 @@ def get_idf_precipitation(ProjectId: str, user: User = Depends(get_user)):
         raise HTTPException(status_code=422, detail="Invalid project coordinates")
 
     try:
-        response = requests.get(AUGUR_PRECIPITATION_URL, params={"lng": lon, "lat": lat}, timeout=(3, 10))
+        url = os.getenv("AUGUR_PRECIPITATION_URL", DEFAULT_PRECIPITATION_URL)
+        response = requests.get(url, params={"lng": lon, "lat": lat}, timeout=(3, 10))
         response.raise_for_status()
         rainfall = response.json()
     except (requests.RequestException, ValueError) as error:

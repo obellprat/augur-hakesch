@@ -22,6 +22,7 @@ def lookup(monkeypatch):
     http = Mock()
     monkeypatch.setattr(discharge, "prisma", db)
     monkeypatch.setattr(requests, "get", http)
+    monkeypatch.delenv("AUGUR_PRECIPITATION_URL", raising=False)
     app = FastAPI()
     app.include_router(discharge.router)
     app.dependency_overrides[discharge.get_user] = lambda: SimpleNamespace(id=7)
@@ -49,9 +50,19 @@ def test_idf_lookup_projects_and_scales_present_return_levels(lookup, point, wgs
     }
     db.project.find_unique.assert_called_once_with(where={"id": "demo", "userId": 7}, include={"Point": True})
     assert len(db.mock_calls) == 1
+    assert http.call_args.args == ("http://view:3000/precipitation/api/location",)
     assert http.call_args.kwargs["params"] == pytest.approx(
         dict(zip(("lng", "lat"), wgs84, strict=True)), abs=1e-6
     )
+
+
+def test_idf_lookup_uses_the_configured_endpoint(lookup, monkeypatch):
+    client, _, _, http = lookup
+    monkeypatch.setenv("AUGUR_PRECIPITATION_URL", "https://www.augur.world/precipitation/api/location")
+    http.return_value.json.return_value = provider_payload(74, 78)
+    response = client.get("/discharge/idf-precipitation", params={"ProjectId": "demo"})
+    assert response.status_code == 200
+    assert http.call_args.args == ("https://www.augur.world/precipitation/api/location",)
 
 
 @pytest.mark.parametrize("payload", [
