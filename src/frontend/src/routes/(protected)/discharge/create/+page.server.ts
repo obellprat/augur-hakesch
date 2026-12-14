@@ -1,31 +1,31 @@
 import { createNewProject } from '$lib/server/project';
-import { fail, redirect } from '@sveltejs/kit';
+import { error, fail, redirect } from '@sveltejs/kit';
 import type { Actions } from './$types';
 import { base } from '$app/paths';
+import { readProjectCoordinates, WGS84 } from '$lib/projectCoordinates';
 
 export const actions = {
 	default: async ({ request, locals }) => {
-		const auth = await locals.auth();
-		const formData = Object.fromEntries(await request.formData());
-		const { title, description, easting, northing } = formData as unknown as {
-			title: string | undefined;
-			description: string | undefined;
-			easting: number | undefined;
-			northing: number | undefined;
-		};
-		if (!title) {
-			return fail(400, { message: 'Missing required fields' });
+		const auth = (await locals.auth()) as { myuser?: { id: number } } | null;
+		const userId = auth?.myuser?.id;
+		if (!userId) error(401);
+		const form = await request.formData();
+		const title = form.get('title');
+		const description = form.get('description');
+		const point = readProjectCoordinates(form, WGS84);
+		if (typeof title !== 'string' || !title.trim()) {
+			return fail(400, { message: 'page.discharge.create.missingTitle' });
+		}
+		if (!point) {
+			return fail(400, { message: 'page.discharge.overview.invalidGlobalCoordinates' });
 		}
 
 		const createdProject = await createNewProject({
 			title: title,
-			description: description!,
-			user: { connect: { id: auth.myuser.id } },
+			description: typeof description === 'string' ? description : '',
+			user: { connect: { id: userId } },
 			Point: {
-				create: {
-					northing: Number(northing),
-					easting: Number(easting)
-				}
+				create: { ...point, crs: WGS84 }
 			}
 		});
 

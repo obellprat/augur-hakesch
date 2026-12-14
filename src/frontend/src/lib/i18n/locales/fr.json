@@ -42,6 +42,9 @@
       },
       "overviewText": "Aperçu",
       "overview": {
+        "longitude": "Longitude",
+        "latitude": "Latitude",
+        "invalidGlobalCoordinates": "Saisissez une longitude de −180° à 180° et une latitude de −80° à 84°.",
         "deleteProject": "Supprimer le projet",
         "description": "Description",
         "discharge-projekt": "Débit – Projet",
@@ -81,6 +84,7 @@
       },
       "project": "Projet",
       "create": {
+        "missingTitle": "Saisissez un titre pour le projet.",
         "createproject": "Créer un projet",
         "exportProject": "Exporter le projet",
         "importProject": "Importer un projet",

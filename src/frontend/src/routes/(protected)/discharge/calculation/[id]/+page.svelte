@@ -14,6 +14,7 @@
 	import type { Action } from 'svelte/action';
 
 	import { env } from '$env/dynamic/public';
+	import { apiError } from '$lib/apiError';
 	//import Apexchart from '$lib/apexchart.svelte';
 
 	type Chart = {
@@ -1361,7 +1362,7 @@
 					}
 				);
 				if (!response.ok) {
-					throw new Error(`API returned status ${response.status}`);
+					throw await apiError(response);
 				}
 				const result = await response.json();
 				if (!result?.task_id) {
@@ -1424,7 +1425,7 @@
 					}
 				);
 				if (!response.ok) {
-					throw new Error(`API returned status ${response.status}`);
+					throw await apiError(response);
 				}
 				const result = await response.json();
 				if (!result?.task_id) {
@@ -1487,7 +1488,7 @@
 					}
 				);
 				if (!response.ok) {
-					throw new Error(`API returned status ${response.status}`);
+					throw await apiError(response);
 				}
 				const result = await response.json();
 				if (!result?.task_id) {
@@ -1550,7 +1551,7 @@
 					}
 				);
 				if (!response.ok) {
-					throw new Error(`API returned status ${response.status}`);
+					throw await apiError(response);
 				}
 				const result = await response.json();
 				if (!result?.task_id) {
@@ -1827,7 +1828,7 @@
 				}
 			);
 			if (!response.ok) {
-				throw new Error(`API returned status ${response.status}`);
+				throw await apiError(response);
 			}
 			const payload = await response.json();
 			if (!payload?.task_id) {

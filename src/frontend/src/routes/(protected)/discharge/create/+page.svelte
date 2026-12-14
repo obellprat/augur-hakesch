@@ -1,6 +1,6 @@
 <script lang="ts">
 	import pageTitle from '$lib/page/pageTitle';
-	import type { ActionData, PageServerData } from './$types';
+	import type { ActionData } from './$types';
 	import { onMount } from 'svelte';
 	import { Map, View, Feature } from 'ol';
 	import { Tile as TileLayer, Vector as VectorLayer } from 'ol/layer';
@@ -10,30 +10,41 @@
 	import Fill from 'ol/style/Fill';
 	import CircleStyle from 'ol/style/Circle.js';
 	import Style from 'ol/style/Style';
-	import { XYZ } from 'ol/source';
+	import OSM from 'ol/source/OSM';
 	import { defaults as defaultControls, ScaleLine } from 'ol/control';
-	import { register } from 'ol/proj/proj4';
-	import proj4 from 'proj4';
+	import { fromLonLat, toLonLat } from 'ol/proj';
 	import '../../../../../node_modules/ol/ol.css';
-	import type { Coordinate } from 'ol/coordinate';
 	import { _ } from 'svelte-i18n';
 
-	let { data, form }: { data: PageServerData; form: ActionData } = $props();
+	let { form }: { form: ActionData } = $props();
 	$pageTitle = $_('page.discharge.title') + '-' + $_('page.discharge.create.createproject');
 
-	let easting = $derived(2600000);
-	let northing = $derived(1200000);
+	let easting = $state<number | undefined>(7.438632);
+	let northing = $state<number | undefined>(46.951083);
+	let map: Map;
+	const marker = new Feature<Point>();
 
-	onMount(async () => {
+	$effect(() => {
+		marker.setGeometry(
+			easting !== undefined && northing !== undefined
+				? new Point(fromLonLat([easting, northing]))
+				: undefined
+		);
+	});
+
+	function centerOnCoordinates() {
+		if (easting !== undefined && northing !== undefined) {
+			map?.getView().setCenter(fromLonLat([easting, northing]));
+		}
+	}
+
+	onMount(() => {
 		const stroke = new Stroke({ color: 'black', width: 2 });
 		const fill = new Fill({ color: 'blue' });
 
-		var vectorSource = new VectorSource({});
-
-		var vectorLayer = new VectorLayer({
-			name: 'Pourpoint',
+		const vectorLayer = new VectorLayer({
 			zIndex: 100,
-			source: vectorSource,
+			source: new VectorSource({ features: [marker], wrapX: false }),
 			style: new Style({
 				image: new CircleStyle({
 					radius: 7,
@@ -43,57 +54,23 @@
 			})
 		});
 
-		function addMarker(coordinates: Coordinate) {
-			var marker = new Feature(new Point(coordinates));
-			var zIndex = 1;
-
-			map.getLayers().forEach((layer) => {
-				if (layer && layer.get('name') && layer.get('name') == 'Pourpoint') {
-					map.removeLayer(layer);
-				}
-			});
-			vectorSource = new VectorSource({});
-			vectorSource.addFeature(marker);
-			vectorLayer.setSource(vectorSource);
-			map.addLayer(vectorLayer);
-		}
-
-		proj4.defs(
-			'EPSG:2056',
-			'+proj=somerc +lat_0=46.95240555555556 +lon_0=7.439583333333333 +k_0=1 +x_0=2600000 +y_0=1200000 +ellps=bessel +towgs84=674.374,15.056,405.346,0,0,0,0 +units=m +no_defs'
-		);
-		register(proj4);
-
-		const backgroundLayer = new TileLayer({
-			source: new XYZ({
-				url: `https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.pixelkarte-farbe/default/current/3857/{z}/{x}/{y}.jpeg`
-			})
-		});
-
-		const view = new View({
-			projection: 'EPSG:2056',
-			center: [easting, northing],
-			zoom: 14
-		});
-
-		const map = new Map({
+		map = new Map({
 			target: 'map',
 			controls: defaultControls().extend([
 				new ScaleLine({
 					units: 'metric'
 				})
 			]),
-			layers: [backgroundLayer, vectorLayer],
-			view: view
+			layers: [new TileLayer({ source: new OSM({ wrapX: false }) }), vectorLayer],
+			view: new View({ center: fromLonLat([7.438632, 46.951083]), zoom: 5 })
 		});
 
-		addMarker([easting, northing]);
-
-		map.on('singleclick', function (e) {
-			northing = Math.round(e.coordinate[1]);
-			easting = Math.round(e.coordinate[0]);
-			addMarker([easting, northing]);
+		map.on('singleclick', ({ coordinate }) => {
+			const [longitude, latitude] = toLonLat(coordinate);
+			easting = Number(longitude.toFixed(6));
+			northing = Number(latitude.toFixed(6));
 		});
+		return () => map.setTarget(undefined);
 	});
 </script>
 
@@ -118,7 +95,7 @@
 							<label for="title" class="form-label"
 								>{$_('page.discharge.overview.projectTitle')}</label
 							>
-							<input type="text" name="title" id="title" class="form-control" />
+							<input type="text" name="title" id="title" class="form-control" required />
 						</div>
 
 						<div class="mb-3">
@@ -129,31 +106,43 @@
 						</div>
 
 						<div class="mb-3">
-							<label for="easting" class="form-label"
-								>{$_('page.discharge.overview.pourpoint')}</label
-							>
 							<div class="row">
 								<div class="col-md-6">
+									<label for="easting" class="form-label">{$_('page.discharge.overview.longitude')}</label>
 									<input
-										type="text"
+										type="number"
+										step="any"
+										min="-180"
+										max="180"
+										required
 										name="easting"
 										id="easting"
 										class="form-control"
-										value={easting}
+										bind:value={easting}
+										onchange={centerOnCoordinates}
 									/>
 								</div>
 								<div class="col-md-6">
+									<label for="northing" class="form-label">{$_('page.discharge.overview.latitude')}</label>
 									<input
-										type="text"
+										type="number"
+										step="any"
+										min="-80"
+										max="84"
+										required
 										name="northing"
 										id="northing"
 										class="form-control"
-										value={northing}
+										bind:value={northing}
+										onchange={centerOnCoordinates}
 									/>
 								</div>
 							</div>
 						</div>
 
+						{#if form?.message}
+							<p class="text-danger" role="alert">{$_(form.message)}</p>
+						{/if}
 						<button type="submit" class="btn btn-primary" data-umami-event="create-project-button">{$_('page.general.save')}</button>
 					</form>
 				</div>

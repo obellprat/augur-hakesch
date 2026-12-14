@@ -42,6 +42,9 @@
       },
       "overviewText": "Overview",
       "overview": {
+        "longitude": "Longitude",
+        "latitude": "Latitude",
+        "invalidGlobalCoordinates": "Enter a longitude from −180° to 180° and a latitude from −80° to 84°.",
         "deleteProject": "Delete project",
         "description": "Description",
         "discharge-projekt": "Discharge - Project",
@@ -81,6 +84,7 @@
       },
       "project": "Project",
       "create": {
+        "missingTitle": "Enter a project title.",
         "createproject": "Create project",
         "exportProject": "Export project",
         "importProject": "Import project",

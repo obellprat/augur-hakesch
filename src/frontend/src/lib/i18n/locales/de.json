@@ -42,6 +42,9 @@
       },
       "overviewText": "Übersicht",
       "overview": {
+        "longitude": "Längengrad",
+        "latitude": "Breitengrad",
+        "invalidGlobalCoordinates": "Geben Sie einen Längengrad von −180° bis 180° und einen Breitengrad von −80° bis 84° ein.",
         "discharge-projekt": "Abfluss - Projekt",
         "projectTitle": "Projekttitel",
         "description": "Beschreibung",
@@ -81,6 +84,7 @@
       },
       "project": "Projekt",
       "create": {
+        "missingTitle": "Geben Sie einen Projekttitel ein.",
         "createproject": "Projekt erstellen",
         "exportProject": "Projekt exportieren",
         "importProject": "Projekt importieren",
