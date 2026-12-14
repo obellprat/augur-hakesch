@@ -3,7 +3,6 @@
 	import Navlink from './navlink.svelte';
 	import { _ } from 'svelte-i18n';
 	import { page } from '$app/state';
-	import { CLIMAQVA_URL } from '$lib/dischargeMigration';
 
 	let props = $props();
 	let dischargeMigrated = $derived(Boolean(page.data.dischargeMigrated));
@@ -49,7 +48,7 @@
 			<Navlink title={$_('page.precipitation.nav')} href="precipitation" icon="ti ti-cloud-rain" />
 			<Navlink
 				title={$_('page.discharge.nav')}
-				href={dischargeMigrated ? CLIMAQVA_URL : 'discharge'}
+				href="discharge"
 				icon="ti ti-chart-histogram"
 				projectcount={dischargeMigrated ? 0 : page.data.projects?.length}
 				currentproject={dischargeMigrated ? null : page.data.project}
