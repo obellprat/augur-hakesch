@@ -25,6 +25,20 @@ from shapely import ops
 from prisma import Prisma
 from calculations.calculations import app
 
+ESA_WORLDCOVER_CLASSES = {
+    10: "Tree cover",
+    20: "Shrubland",
+    30: "Grassland",
+    40: "Cropland",
+    50: "Built-up",
+    60: "Bare / sparse vegetation",
+    70: "Snow and ice",
+    80: "Permanent water bodies",
+    90: "Herbaceous wetland",
+    95: "Mangroves",
+    100: "Moss and lichen",
+}
+
 @app.task(name="get_curve_numbers", bind=True)
 def get_curve_numbers(self, projectId: str, userId: int, soil_data_source: str = "bek", own_soil: bool = True  ):
     """
@@ -218,22 +232,6 @@ def load_local_esa_worldcover(bbox, *, mask_nodata=False):
             # Get the transform for the window
             window_transform = rasterio.windows.transform(window, src.transform)
             
-            # ESA WorldCover 2021 classification values (raw values, not curve numbers)
-            # Curve numbers will be calculated using lookup tables
-            worldcover_classes = {
-                10: "Tree cover",
-                20: "Shrubland", 
-                30: "Grassland",
-                40: "Cropland",
-                50: "Built-up",
-                60: "Bare / sparse vegetation",
-                70: "Snow and ice",
-                80: "Permanent water bodies",
-                90: "Herbaceous wetland",
-                95: "Mangroves",
-                100: "Moss and lichen"
-            }
-            
             print(f"Successfully loaded ESA WorldCover 2021 data for bbox: {bbox}")
             print(f"Data shape: {data.shape}")
             print(f"Unique values: {np.unique(data)}")
@@ -243,7 +241,7 @@ def load_local_esa_worldcover(bbox, *, mask_nodata=False):
                 'data': data,
                 'transform': window_transform,
                 'crs': src.crs,
-                'classification': worldcover_classes,
+                'classification': ESA_WORLDCOVER_CLASSES.copy(),
                 'bbox': bbox,
                 'vrt_file': vrt_file_path,
                 'resolution': 10,  # meters

@@ -18,7 +18,7 @@ from calculations.terrain import (
     D8_DIRECTIONS, build_online_terrain, delineate_catchment, global_geodata_dir,
     write_online_terrain,
 )
-from calculations.curvenumbers import load_local_esa_worldcover, reproject_raster_data_to_target
+from calculations.worldcover import load_geodata_worldcover
 from rasterio.warp import transform_geom
 try:
     from prisma.engine.errors import EngineConnectionError
@@ -1665,16 +1665,8 @@ def _prepare_global_geodata(self, project_id, user_id, longitude, latitude, a_cr
 
         self.update_state(state="PROGRESS", meta={"text": "Aligning land cover", "progress": 70})
         bounds = ops.unary_union([shape(feature["geometry"]) for feature in catchment["features"]]).bounds
-        land_cover = load_local_esa_worldcover(bounds)
-        if land_cover is None:
-            raise ValueError("ESA WorldCover data is unavailable for the catchment")
-        cover = reproject_raster_data_to_target(
-            land_cover["data"], land_cover["transform"], land_cover["crs"],
-            grid.shape, grid.affine, terrain.crs,
-        )
         mask = np.asarray(grid.view(terrain.catchment, dtype=np.uint8), dtype=bool)
-        if not np.isin(cover[mask], tuple(land_cover["classification"])).all():
-            raise ValueError("ESA WorldCover does not cover the entire catchment")
+        cover = load_geodata_worldcover(bounds, mask, grid.affine, terrain.crs, target, result)
         slope = grid.cell_slopes(
             fdir=terrain.fdir, dirmap=D8_DIRECTIONS, dem=terrain.dem, nodata=0
         )

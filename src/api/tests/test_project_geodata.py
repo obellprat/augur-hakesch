@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from shapely.geometry import box
 
-from calculations import discharge
+from calculations import discharge, worldcover
 from routers import discharge as routes
 from routers import file as files
 from tests.test_online_terrain import synthetic_terrain
@@ -60,6 +60,9 @@ def test_global_geodata_dispatch_persists_and_serves_the_project(
 ):
     client, project, db = project_geodata
     dispatch = Mock()
+    monkeypatch.setattr(
+        worldcover, "_read_online_window", Mock(side_effect=AssertionError("Local VRT covers the catchment")),
+    )
     task = discharge.prepare_discharge_hydroparameters
     monkeypatch.setattr(task, "apply_async", dispatch)
     response = client.get(
@@ -100,12 +103,56 @@ def test_global_geodata_dispatch_persists_and_serves_the_project(
     assert client.get("/file/isozones/demo").content == (output_dir / "isozones_cog.tif").read_bytes()
 
 
-def test_global_geodata_missing_cover_leaves_previous_result(project_geodata):
+def test_global_geodata_partial_local_cover_uses_and_reuses_online_crop(
+    project_geodata, world_cover, monkeypatch,
+):
+    _, project, _ = project_geodata
+    with rasterio.open("data/esa_worldcover_2021.vrt", "r+") as local:
+        cover = local.read(1)
+        _, column = local.index(project.Point.easting, project.Point.northing)
+        cover[:, :column] = 10
+        cover[:, column:] = 40
+        online = {"data": cover, "transform": local.transform, "crs": local.crs}
+        local.write(np.where(cover == 10, 10, 0), 1)
+    fetch = Mock(return_value=online)
+    monkeypatch.setattr(worldcover, "_read_online_window", fetch)
+    task = discharge.prepare_discharge_hydroparameters
+    args = (project.id, 7, project.Point.easting, project.Point.northing)
+    task.run(*args, point_crs="EPSG:4326")
+    output_dir = Path("data/7/demo/global_geodata")
+    with rasterio.open(output_dir / "worldcover_2021.tif") as cached, rasterio.open(
+        output_dir / "isozones_cog.tif"
+    ) as isozones:
+        assert cached.crs == isozones.crs
+        assert cached.transform == isozones.transform
+        assert {10, 40} <= set(np.unique(cached.read(1)))
+    first_crop = (output_dir / "worldcover_2021.tif").read_bytes()
+    Path("data/esa_worldcover_2021.vrt").unlink()
+    task.run(*args, point_crs="EPSG:4326")
+    assert (output_dir / "worldcover_2021.tif").read_bytes() == first_crop
+    fetch.assert_called_once()
+
+
+@pytest.mark.parametrize("source_unavailable", [True, False])
+def test_global_geodata_missing_cover_leaves_previous_result(
+    project_geodata, monkeypatch, source_unavailable,
+):
     _, project, db = project_geodata
     output_dir = Path("data/7/demo/global_geodata")
     output_dir.mkdir(parents=True)
     (output_dir / "catchment.geojson").write_text("previous")
-    with pytest.raises(ValueError, match="WorldCover data is unavailable"):
+    if source_unavailable:
+        fetch = Mock(side_effect=ValueError("ESA WorldCover data is unavailable"))
+        expected = "WorldCover data is unavailable"
+    else:
+        fetch = Mock(return_value={
+            "data": np.zeros((140, 140), dtype="uint8"),
+            "transform": rasterio.transform.from_bounds(12.58, 41.77, 12.64, 41.83, 140, 140),
+            "crs": "EPSG:4326",
+        })
+        expected = "does not cover the entire catchment"
+    monkeypatch.setattr(worldcover, "_read_online_window", fetch)
+    with pytest.raises(ValueError, match=expected):
         discharge.prepare_discharge_hydroparameters.run(
             project.id, 7, project.Point.easting, project.Point.northing,
             point_crs="EPSG:4326",
