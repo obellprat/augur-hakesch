@@ -5,7 +5,6 @@
 	import { page } from '$app/state';
 
 	let props = $props();
-	let dischargeMigrated = $derived(Boolean(page.data.dischargeMigrated));
 	let aboutActive = $derived(
 		page.url.pathname.includes('/about') ||
 			page.url.pathname.includes('/news') ||
@@ -50,8 +49,8 @@
 				title={$_('page.discharge.nav')}
 				href="discharge"
 				icon="ti ti-chart-histogram"
-				projectcount={dischargeMigrated ? 0 : page.data.projects?.length}
-				currentproject={dischargeMigrated ? null : page.data.project}
+				projectcount={page.data.projects?.length}
+				currentproject={page.data.project}
 			/>
 
 			<!--<Navlink title="Isozones" href="isozones" icon="ti ti-stopwatch" />-->

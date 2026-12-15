@@ -1,14 +1,12 @@
-import { createNewProject } from '$lib/server/project';
-import { error, fail, redirect } from '@sveltejs/kit';
+import { createNewProject, requireProjectUser } from '$lib/server/project';
+import { fail, redirect } from '@sveltejs/kit';
 import type { Actions } from './$types';
 import { base } from '$app/paths';
 import { readProjectCoordinates, WGS84 } from '$lib/projectCoordinates';
 
 export const actions = {
 	default: async ({ request, locals }) => {
-		const auth = (await locals.auth()) as { myuser?: { id: number } } | null;
-		const userId = auth?.myuser?.id;
-		if (!userId) error(401);
+		const userId = await requireProjectUser(locals);
 		const form = await request.formData();
 		const title = form.get('title');
 		const description = form.get('description');

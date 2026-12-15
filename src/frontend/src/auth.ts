@@ -82,23 +82,12 @@ export const { handle, signIn, signOut } = SvelteKitAuth(async () => {
 				return token;
 			},
 			async session({ session, token }: { session: any; token: any }) {
-				const users = await prisma.user.findMany({});
-				let myuser = users.find((t: { email?: string | null }) => t.email == session.user.email);
-				if (myuser) {
-					if (myuser.name != session.user.name) {
-						myuser = await prisma.user.update({
-							where: { id: myuser.id },
-							data: { name: session.user.name }
-						});
-					}
-				} else {
-					myuser = await prisma.user.create({
-						data: {
-							email: session.user.email,
-							name: session.user.name
-						}
-					});
-				}
+				const { email, name } = session.user;
+				const existing = await prisma.user.findUnique({ where: { email } });
+				// Multiple layout loads can resolve the first session at the same time.
+				const myuser = existing && existing.name === name
+					? existing
+					: await prisma.user.upsert({ where: { email }, update: { name }, create: { email, name } });
 				session.myuser = myuser;
 				session.access_token = token.access_token;
 				session.refresh_token = token.refresh_token;

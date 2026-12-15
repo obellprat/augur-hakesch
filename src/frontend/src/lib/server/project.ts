@@ -1,5 +1,23 @@
-import type { Prisma } from '../../../prisma/src/generated/prisma/client';
+import { Prisma, type ZoneParameter } from '../../../prisma/src/generated/prisma/client';
 import { prisma } from '$lib/prisma';
+import { error } from '@sveltejs/kit';
+
+export async function requireProjectUser(locals: App.Locals) {
+	const session = (await locals.auth()) as { myuser?: { id: number } } | null;
+	const userId = session?.myuser?.id;
+	if (!userId) error(403, 'Sign in to access projects');
+	return userId;
+}
+
+export function handleMissingProjectRecord(cause: unknown): never {
+	if (
+		cause instanceof Prisma.PrismaClientKnownRequestError &&
+		['P2017', 'P2018', 'P2025'].includes(cause.code)
+	) {
+		error(404, 'Project or calculation record not found');
+	}
+	throw cause;
+}
 
 const createNewProject = async (project: Prisma.ProjectCreateInput) => {
 	// Get all annualities (2.3, 20, 100)
@@ -73,11 +91,9 @@ const createNewProject = async (project: Prisma.ProjectCreateInput) => {
 	return createdProject;
 };
 
-const getProjectById = async (id: string) => {
+const getProjectById = async (id: string, userId: number) => {
 	return await prisma.project.findUnique({
-		where: {
-			id
-		},
+		where: { id, userId },
 		include: {
 			Point: true,
 			IDF_Parameters: true,
@@ -138,13 +154,6 @@ const getProjectById = async (id: string) => {
 	});
 };
 
-const updateProject = async (projectId: string, project: Prisma.ProjectUpdateInput) => {
-	return await prisma.project.update({
-		where: { id: projectId },
-		data: project
-	});
-};
-
 const getAllProjects = async (userId: number) => {
 	return await prisma.project.findMany({
 		where: {
@@ -172,24 +181,18 @@ const getAllProjects = async (userId: number) => {
 	});
 };
 
-const getAllZones = async () => {
+const getAllZones = async (): Promise<ZoneParameter[]> => {
 	return await prisma.ZoneParameter.findMany({});
 };
 
-const deleteProject = async (projectId: string, userId: number) => {
-	return await prisma.project.delete({
-		where: {
-			user: { id: userId },
-			id: projectId
-		}
-	});
-};
+export async function deleteProjects(ids: string[], userId: number) {
+	try {
+		await prisma.$transaction(
+			[...new Set(ids)].map((id) => prisma.project.delete({ where: { id, userId } }))
+		);
+	} catch (cause) {
+		handleMissingProjectRecord(cause);
+	}
+}
 
-export {
-	createNewProject,
-	getProjectById,
-	updateProject,
-	getAllProjects,
-	deleteProject,
-	getAllZones
-};
+export { createNewProject, getProjectById, getAllProjects, getAllZones };
