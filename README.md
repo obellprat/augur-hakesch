@@ -31,7 +31,7 @@ flowchart LR
   API -->|Tasks| Celery[worker: Celery]
   Celery <--> Redis[(Redis :6379)]
   API --> Keycloak[(Keycloak IdP)]
-  API -->|Static| Data[(src/api/data)]
+  API -->|Local files| Data[(src/api/data)]
 ```
 
 | Service | Technology | Port | Description |

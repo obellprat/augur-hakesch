@@ -1,6 +1,5 @@
 from fastapi import APIRouter, Depends, Response, HTTPException, UploadFile, File, Query
 from fastapi.responses import FileResponse
-from celery.result import AsyncResult
 from helpers.prisma import prisma
 from helpers.user import get_user
 from prisma.models import User
@@ -38,12 +37,6 @@ async def check_valid_region(
     point = Point(x, y)
     is_valid = bool(gdf.intersects(point).any())
     return {"valid": is_valid}
-
-
-@router.get("/{task_id}")
-def get_file(task_id):
-    task_result = AsyncResult(task_id)
-    return Response(content=task_result.result, media_type="application/zip")
 
 
 @router.get("/catchment/{project_id}")

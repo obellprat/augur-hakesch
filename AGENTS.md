@@ -17,7 +17,7 @@ flowchart LR
   API -->|Tasks| Celery[worker: Celery]
   Celery <--> Redis[(redis:6379)]
   API --> Keycloak[(Keycloak IdP)]
-  API -->|Static| Data[(src/api/data)]
+  API -->|Local files| Data[(src/api/data)]
 ```
 
 ## Build, Test, and Development
@@ -49,5 +49,5 @@ flowchart LR
 
 ## Security & Configuration
 - Secrets live in `.env` (local only). Never commit secrets. Keycloak values: `PUBLIC_KEYCLOAK_URL`, `AUTH_KEYCLOAK_ID`, `AUTH_KEYCLOAK_SECRET`.
-- Static data served from `src/api/data/`; avoid placing sensitive files there.
+- API data lives in `src/api/data/`. Project downloads use authenticated, ownership-checked routes.
 - After Prisma schema edits, regenerate clients and review migrations before pushing.
