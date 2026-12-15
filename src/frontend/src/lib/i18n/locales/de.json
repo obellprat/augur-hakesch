@@ -66,6 +66,10 @@
       "create": {
         "missingTitle": "Geben Sie einen Projekttitel ein.",
         "createproject": "Projekt erstellen",
+        "search": "Suchen",
+        "searchPlace": "Ort suchen",
+        "searchNoResults": "Kein Ort gefunden. Versuchen Sie einen anderen Namen.",
+        "searchError": "Die Ortssuche ist nicht verfügbar. Wählen Sie den Punkt auf der Karte oder geben Sie Koordinaten ein.",
         "exportProject": "Projekt exportieren",
         "importProject": "Projekt importieren",
         "importProjectTitle": "Projekt importieren",

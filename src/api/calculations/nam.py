@@ -82,7 +82,14 @@ def load_global_nam_inputs(project_id, user_id, longitude, latitude):
         if not np.isfinite(dem[mask]).all():
             raise ValueError("Global DEM does not cover the NAM catchment")
         bounds = transform_bounds(crs, "EPSG:4326", *grid.bounds)
-        cn = global_curve_numbers(bounds, grid, mask)
+        cover = None
+        # Global Geodata caches online WorldCover on this grid when the local VRT lacks the area.
+        cached = directory / "worldcover_2021.tif"
+        if cached.is_file():
+            with rasterio.open(cached) as source:
+                if (source.crs, source.transform, source.shape) == (crs, affine, grid.shape):
+                    cover = source.read(1)
+        cn = global_curve_numbers(bounds, grid, mask, cover)
 
     return GlobalNAMInputs(
         cn, np.where(mask, zones, np.nan), np.where(mask, dem, np.nan),

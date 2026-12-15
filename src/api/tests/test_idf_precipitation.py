@@ -109,3 +109,13 @@ def test_idf_lookup_rejects_unknown_project_without_calling_provider(lookup):
     response = client.get("/discharge/idf-precipitation", params={"ProjectId": "demo"})
     assert response.status_code == 404
     http.assert_not_called()
+
+
+def test_idf_lookup_reports_missing_provider_coverage_as_unavailable_data(lookup):
+    client, _, db, http = lookup
+    http.return_value.status_code = 404
+    response = client.get("/discharge/idf-precipitation", params={"ProjectId": "demo"})
+    assert response.status_code == 422
+    assert "no data for this location" in response.json()["detail"]
+    http.return_value.json.assert_not_called()
+    assert len(db.mock_calls) == 1

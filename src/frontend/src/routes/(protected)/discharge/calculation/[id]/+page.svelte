@@ -14,7 +14,7 @@
 	import type { Action } from 'svelte/action';
 
 	import { env } from '$env/dynamic/public';
-	import { apiError } from '$lib/apiError';
+	import { apiError, apiErrorText } from '$lib/apiError';
 	//import Apexchart from '$lib/apexchart.svelte';
 
 	type Chart = {
@@ -626,16 +626,10 @@
 		apiErrorMessage = getApiErrorFallback();
 	});
 
-	function showApiErrorModal(detail?: string) {
-		const fallback = getApiErrorFallback();
-		apiErrorMessage = detail ? `${fallback} (${detail})` : fallback;
-		(globalThis as any).$('#api-error-modal').modal('show');
-	}
-
 	function handleApiError(context: string, error: unknown) {
 		console.error(context, error);
-		const detail = error instanceof Error ? error.message : undefined;
-		showApiErrorModal(detail);
+		apiErrorMessage = apiErrorText(error, getApiErrorFallback());
+		(globalThis as any).$('#api-error-modal').modal('show');
 	}
 
 	function hasValidIdfInputs() {
@@ -1802,8 +1796,9 @@
 		if (projectCalculationInFlight || scenarioBatchInFlight) {
 			return;
 		}
-		// Show modal and initialize progress
-		(globalThis as any).$('#calculation-progress-modal').modal('show');
+		projectCalculationInFlight = true;
+		// Initialize progress; the modal opens only once the API accepted the job, because
+		// Bootstrap ignores hide() while a modal fades in and a fast refusal left it over the error.
 		const progressBarEl = document.querySelector(
 			'#calculation-progress-modal .progress-bar'
 		) as HTMLElement;
@@ -1834,12 +1829,17 @@
 			if (!payload?.task_id) {
 				throw new Error('API response missing task_id');
 			}
-			projectCalculationInFlight = true;
+			for (const warning of payload.warnings ?? []) {
+				toast.push(warning, {
+					theme: { '--toastColor': 'black', '--toastBackground': '#ffc107' },
+					initial: 0
+				});
+			}
+			showProgressModal();
 			getGroupStatus(payload.task_id);
 		} catch (error) {
 			projectCalculationInFlight = false;
 			handleApiError('calculateProject failed', error);
-			(globalThis as any).$('#calculation-progress-modal').modal('hide');
 		}
 	}
 
@@ -1870,6 +1870,25 @@
 		resolvePendingBulkSave = null;
 		pendingBulkSavePromise = null;
 	}
+	let progressModalShown: Promise<unknown> = Promise.resolve();
+
+	function showProgressModal() {
+		const modal = (globalThis as any).$('#calculation-progress-modal');
+		// Bootstrap ignores hide() during the fade-in, so a fast result waits until the modal is shown.
+		// The timeout covers a show() that Bootstrap skipped and therefore never fires shown.bs.modal.
+		progressModalShown = new Promise((resolve) => {
+			modal.one('shown.bs.modal', resolve);
+			setTimeout(resolve, 1000);
+		});
+		modal.modal('show');
+	}
+
+	function hideProgressModal() {
+		progressModalShown.then(() =>
+			(globalThis as any).$('#calculation-progress-modal').modal('hide')
+		);
+	}
+
 	function getGroupStatus(taskID: String) {
 		fetch(env.PUBLIC_HAKESCH_API_PATH + `/task/group/${taskID}`, {
 			method: 'GET',
@@ -1903,7 +1922,7 @@
 
 				if (completed === total) {
 					projectCalculationInFlight = false;
-					(globalThis as any).$('#calculation-progress-modal').modal('hide');
+					hideProgressModal();
 					toast.push($_('page.discharge.calculation.calcsuccess'), {
 						theme: {
 							'--toastColor': 'mintcream',
@@ -1915,7 +1934,7 @@
 					return;
 				} else if (res.status === 'FAILURE') {
 					projectCalculationInFlight = false;
-					(globalThis as any).$('#calculation-progress-modal').modal('hide');
+					hideProgressModal();
 					toast.push(
 						'<h3 style="padding:5;">' +
 							$_('page.discharge.calculation.calcerror') +
@@ -1941,7 +1960,7 @@
 			.catch((err) => {
 				projectCalculationInFlight = false;
 				console.log(err);
-				(globalThis as any).$('#calculation-progress-modal').modal('hide');
+				hideProgressModal();
 			});
 	}
 

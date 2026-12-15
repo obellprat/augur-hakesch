@@ -122,3 +122,61 @@ def test_global_nam_incomplete_inputs_block_both_paths(nam_project, monkeypatch,
         assert response.status_code == 409
         assert message in response.json()["detail"]
     dispatch.assert_not_called()
+
+
+def test_global_nam_uses_cached_online_worldcover(nam_project):
+    _, project, _ = nam_project
+    write_soil(2)
+    directory = Path("data/7/demo/global_geodata")
+    with rasterio.open(directory / "isozones_cog.tif") as grid:
+        profile = dict(grid.profile, dtype="uint8", nodata=0, count=1)
+    with rasterio.open(directory / "worldcover_2021.tif", "w", **profile) as cover:
+        cover.write(np.full(cover.shape, 10, dtype="uint8"), 1)
+    Path("data/esa_worldcover_2021.vrt").unlink()  # The local VRT covers only Switzerland.
+    inputs = nam.load_global_nam_inputs(
+        project.id, project.userId, project.Point.easting, project.Point.northing,
+    )
+    assert set(inputs.curve_numbers[np.isfinite(inputs.curve_numbers)]) == {74}
+
+
+def test_unavailable_global_nam_does_not_block_other_methods(nam_project, monkeypatch):
+    client, project, db = nam_project  # No HYSOGs file is written.
+    project.Mod_Fliesszeit = [SimpleNamespace(id=5, Annuality=SimpleNamespace(number=100), Vo20=2.5, psi=0.4)]
+    dispatch = Mock(return_value=SimpleNamespace(id="project-group"))
+    monkeypatch.setattr(routes.launch_group, "delay", dispatch)
+    response = client.get("/discharge/calculate_project", params={"ProjectId": project.id})
+    assert response.status_code == 200
+    assert response.json()["task_id"] == "project-group"
+    [warning] = response.json()["warnings"]
+    assert warning.startswith("NAM.BE was not calculated") and "HYSOGs" in warning
+    jobs = dispatch.call_args.args[0]
+    assert len(jobs) == 4
+    assert {job.task for job in jobs} == {routes.modifizierte_fliesszeit.name}
+    stale = db.nam.update.call_args.kwargs
+    assert stale["where"] == {"id": 13}
+    assert stale["data"] == {
+        relation: {"disconnect": True}
+        for relation in ("NAM_Result", "NAM_Result_1_5", "NAM_Result_2", "NAM_Result_3", "NAM_Result_4")
+    }
+
+
+@pytest.mark.parametrize("method,status", [("koella", 200), ("modified_flow_time", 409)])
+def test_flat_catchment_blocks_only_methods_that_need_delta_h(nam_project, monkeypatch, method, status):
+    client, project, db = nam_project
+    write_soil(2)
+    project.delta_h = 0
+    if method == "koella":
+        project.Koella = [SimpleNamespace(id=6, Annuality=SimpleNamespace(number=100), Vo20=2.5, glacier_area=0)]
+    else:
+        project.Mod_Fliesszeit = [SimpleNamespace(id=5, Annuality=SimpleNamespace(number=100), Vo20=2.5, psi=0.4)]
+    dispatch = Mock(return_value=SimpleNamespace(id="project-group"))
+    monkeypatch.setattr(routes.launch_group, "delay", dispatch)
+    response = client.get("/discharge/calculate_project", params={"ProjectId": project.id})
+    assert response.status_code == status
+    if status == 200:
+        [warning] = response.json()["warnings"]
+        assert "NAM.BE was not calculated" in warning and "metrics" in warning
+        assert {job.task for job in dispatch.call_args.args[0]} == {routes.koella.name}
+    else:
+        assert "metrics" in response.json()["detail"]
+        dispatch.assert_not_called()

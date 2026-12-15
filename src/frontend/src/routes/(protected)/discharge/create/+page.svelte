@@ -32,6 +32,48 @@
 		);
 	});
 
+	let searchQuery = $state('');
+	let searchResults = $state<{ place_id: number; display_name: string; lat: string; lon: string }[]>([]);
+	let searchMessage = $state('');
+	let searchRequest = 0;
+	let nextSearchAt = 0;
+
+	// Nominatim policy: explicit searches only (no autocomplete), at most 1 request per second.
+	// shortcut: the limit is per browser tab; proxy and cache searches server-side if AUGUR traffic grows.
+	async function searchPlace() {
+		const query = searchQuery.trim();
+		const request = ++searchRequest;
+		searchMessage = '';
+		searchResults = [];
+		if (query.length < 3) return;
+		const wait = Math.max(0, nextSearchAt - Date.now());
+		nextSearchAt = Date.now() + wait + 1000;
+		if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+		if (request !== searchRequest) return; // A newer search replaced this one before it was sent.
+		try {
+			const response = await fetch(
+				'https://nominatim.openstreetmap.org/search?' +
+					new URLSearchParams({ format: 'json', q: query, limit: '5' })
+			);
+			if (!response.ok) throw new Error(`Nominatim returned HTTP ${response.status}`);
+			const results = await response.json();
+			if (request !== searchRequest) return;
+			searchResults = results;
+			if (!searchResults.length) searchMessage = $_('page.discharge.create.searchNoResults');
+		} catch (error) {
+			if (request !== searchRequest) return;
+			console.error('Place search failed', error);
+			searchMessage = $_('page.discharge.create.searchError');
+		}
+	}
+
+	function selectPlace({ lat, lon }: { lat: string; lon: string }) {
+		easting = Number(Number(lon).toFixed(6));
+		northing = Number(Number(lat).toFixed(6));
+		map?.getView().animate({ center: fromLonLat([easting, northing]), zoom: 14 });
+		searchResults = [];
+	}
+
 	function centerOnCoordinates() {
 		if (easting !== undefined && northing !== undefined) {
 			map?.getView().setCenter(fromLonLat([easting, northing]));
@@ -66,6 +108,7 @@
 		});
 
 		map.on('singleclick', ({ coordinate }) => {
+			searchResults = [];
 			const [longitude, latitude] = toLonLat(coordinate);
 			easting = Number(longitude.toFixed(6));
 			northing = Number(latitude.toFixed(6));
@@ -152,6 +195,55 @@
 						{$_('page.discharge.overview.pourpoint')}
 						<span class="text-muted">({$_('page.discharge.overview.changePoutPoint')})</span>
 					</div>
+					<form
+						class="position-relative mb-2"
+						role="search"
+						onsubmit={(event) => {
+							event.preventDefault();
+							searchPlace();
+						}}
+					>
+						<div class="input-group">
+							<span class="input-group-text" aria-hidden="true">
+								<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+									<path
+										d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"
+									/>
+								</svg>
+							</span>
+							<input
+								type="search"
+								class="form-control"
+								placeholder={$_('page.discharge.create.searchPlace')}
+								aria-label={$_('page.discharge.create.searchPlace')}
+								autocomplete="off"
+								bind:value={searchQuery}
+								onkeydown={(event) => event.key === 'Escape' && (searchResults = [])}
+							/>
+							<button type="submit" class="btn btn-primary">{$_('page.discharge.create.search')}</button>
+						</div>
+						{#if searchResults.length}
+							<div class="list-group position-absolute w-100 shadow bg-body" style="z-index: 1000;">
+								{#each searchResults as place (place.place_id)}
+									<button
+										type="button"
+										class="list-group-item list-group-item-action"
+										onclick={() => selectPlace(place)}>{place.display_name}</button
+									>
+								{/each}
+								<small class="list-group-item text-muted"
+									>Search by <a href="https://nominatim.openstreetmap.org/" target="_blank" rel="noopener"
+										>Nominatim</a
+									>, data &copy;
+									<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener"
+										>OpenStreetMap contributors</a
+									></small
+								>
+							</div>
+						{:else if searchMessage}
+							<p class="text-muted small mt-1 mb-0" role="status">{searchMessage}</p>
+						{/if}
+					</form>
 					<div class="d-flex flex-grow-1" style="height:700px;" id="map"></div>
 				</div>
 			</div>

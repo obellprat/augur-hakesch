@@ -7,7 +7,7 @@
 	import { base } from '$app/paths';
 	import { invalidateAll } from '$app/navigation';
 	import { isGlobalTerrainPoint, LV95, WGS84 } from '$lib/projectCoordinates';
-	import { apiError } from '$lib/apiError';
+	import { ApiResponseError, apiError, apiErrorText } from '$lib/apiError';
 
 	import GeoJSON from 'ol/format/GeoJSON.js';
 	import { Map, View, Feature } from 'ol';
@@ -193,14 +193,12 @@
 		} catch (error) {
 			geoTaskInFlight = false;
 			console.error('calculateGeodatas failed', error);
-			const detail = error instanceof Error ? error.message : '';
-			showApiErrorModal(detail);
+			showApiErrorModal(error);
 		}
 	}
 
-	function showApiErrorModal(detail?: string) {
-		const fallback = getApiErrorFallback();
-		apiErrorMessage = detail ? `${fallback} (${detail})` : fallback;
+	function showApiErrorModal(error: unknown) {
+		apiErrorMessage = apiErrorText(error, getApiErrorFallback());
 		const jq = (globalThis as any).$;
 		if (jq) {
 			jq('#generate-modal').modal('hide');
@@ -222,7 +220,7 @@
 				if (!isMounted) return;
 				if (res.task_status === 'FAILURE') {
 					geoTaskInFlight = false;
-					showApiErrorModal(res.task_result);
+					showApiErrorModal(new ApiResponseError(res.task_result));
 					return;
 				}
 				
@@ -419,7 +417,9 @@
 			const isozone_source = new GeoTIFF({
 				sources: [
 					{
-						url: `${env.PUBLIC_HAKESCH_API_PATH}/file/isozones/${projectId}?task=${data.project.isozones_taskid}`
+						url: `${env.PUBLIC_HAKESCH_API_PATH}/file/isozones/${projectId}?task=${data.project.isozones_taskid}`,
+						// The writer stores NoData as NaN but declares nodata=0, which never masks those pixels.
+						nodata: NaN
 					}
 				],
 				sourceOptions: { headers: { Authorization: 'Bearer ' + data.session.access_token } },
@@ -436,15 +436,21 @@
 				opacity: 0.8,
 				style: {
 					color: [
-						'interpolate',
-						['linear'],
-						['band', 1],
-						-1, // undefined
+						'case',
+						// Band 2 is the nodata alpha band, which a custom color would otherwise ignore.
+						['==', ['band', 2], 0],
 						[0, 0, 0, 0],
-						0, // undefined
-						[255, 0, 0],
-						5,
-						[255, 210, 210]
+						[
+							'interpolate',
+							['linear'],
+							['band', 1],
+							-1, // undefined
+							[0, 0, 0, 0],
+							0, // undefined
+							[255, 0, 0],
+							5,
+							[255, 210, 210]
+						]
 					]
 				}
 			});
@@ -550,7 +556,9 @@
 
 		const backgroundLayer = new TileLayer<XYZ>();
 		const swissTiles = new XYZ({
-			url: 'https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.pixelkarte-farbe/default/current/3857/{z}/{x}/{y}.jpeg'
+			url: 'https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.pixelkarte-farbe/default/current/3857/{z}/{x}/{y}.jpeg',
+			// The 3857_19 tile matrix ends at z19; deeper tiles return HTTP 400, so OpenLayers upscales z19.
+			maxZoom: 19
 		});
 		const globalTiles = new OSM({ wrapX: false });
 

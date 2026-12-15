@@ -1085,18 +1085,22 @@ def apply_qgis_plugin_curve_number_calculation_simplified(curve_number_raster, l
     return curve_number_raster, landcover_reprojected, soil_reprojected
 
 
-def global_curve_numbers(bounds, grid, catchment_mask):
-    """Apply the existing lookup on a projected catchment's routing grid."""
-    land_cover = load_local_esa_worldcover(bounds, mask_nodata=True)
-    if land_cover is None:
-        raise ValueError("Global NAM requires ESA WorldCover data")
-    soil = load_local_hysogs_soil_data(bounds, mask_nodata=True)
-    cover, hsg = (
-        reproject_raster_data_to_target(
+def global_curve_numbers(bounds, grid, catchment_mask, cover=None):
+    """Apply the existing lookup on a projected catchment's routing grid.
+
+    `cover` is WorldCover already aligned to `grid`; without it the local VRT is read.
+    """
+    def align(source):
+        return reproject_raster_data_to_target(
             source["data"], source["transform"], source["crs"], grid.shape, grid.transform, grid.crs
         )
-        for source in (land_cover, soil)
-    )
+
+    if cover is None:
+        land_cover = load_local_esa_worldcover(bounds, mask_nodata=True)
+        if land_cover is None:
+            raise ValueError("Global NAM requires ESA WorldCover data")
+        cover = align(land_cover)
+    hsg = align(load_local_hysogs_soil_data(bounds, mask_nodata=True))
     pairs = np.unique(np.column_stack((cover[catchment_mask], hsg[catchment_mask])), axis=0)
     lookup = create_curve_number_lookup_table()
     numbers = np.full(grid.shape, np.nan, dtype=np.float32)

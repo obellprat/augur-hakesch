@@ -140,6 +140,8 @@ def get_idf_precipitation(ProjectId: str, user: User = Depends(get_user)):
     try:
         url = os.getenv("AUGUR_PRECIPITATION_URL", DEFAULT_PRECIPITATION_URL)
         response = requests.get(url, params={"lng": lon, "lat": lat}, timeout=(3, 10))
+        if response.status_code == 404:
+            raise HTTPException(status_code=422, detail="AUGUR Precipitation has no data for this location")
         response.raise_for_status()
         rainfall = response.json()
     except (requests.RequestException, ValueError) as error:
@@ -204,15 +206,25 @@ def get_calculate_project(ProjectId:str, user: User = Depends(get_user)):
         )
 
         global_project = _is_global_project(project)
+        nam_calculations = project.NAM
+        warnings = []
         if global_project:
             if not (project.Mod_Fliesszeit or project.Koella or project.ClarkWSL or project.NAM):
                 raise GlobalGeodataUnavailable(status_code=409, detail="Configure a supported discharge method first")
             _require_global_calculation_inputs(
                 project, modified_flow_time=bool(project.Mod_Fliesszeit),
-                koella=bool(project.Koella), clark_wsl=bool(project.ClarkWSL), nam=bool(project.NAM),
+                koella=bool(project.Koella), clark_wsl=bool(project.ClarkWSL),
             )
             if project.NAM:
-                _require_global_nam_inputs(project, project.NAM)
+                try:
+                    _require_global_calculation_inputs(project, nam=True)
+                    _require_global_nam_inputs(project, project.NAM)
+                except GlobalGeodataUnavailable as error:
+                    # Missing NAM data must not block the methods that have their inputs.
+                    if not (project.Mod_Fliesszeit or project.Koella or project.ClarkWSL):
+                        raise
+                    nam_calculations = []
+                    warnings.append(f"NAM.BE was not calculated: {error.detail}")
         doDoTasks = []
 
         # Climate scenarios to calculate
@@ -287,7 +299,7 @@ def get_calculate_project(ProjectId:str, user: User = Depends(get_user)):
                     point_crs=project.Point.crs,
                 ))
 
-        for nam_obj in project.NAM:
+        for nam_obj in nam_calculations:
             for scenario in climate_scenarios:
                 doDoTasks.append(nam.s(
                     P_low_1h=project.IDF_Parameters.P_low_1h,
@@ -321,7 +333,15 @@ def get_calculate_project(ProjectId:str, user: User = Depends(get_user)):
         if len(doDoTasks) > 0:
             if global_project:
                 task = launch_group.delay(doDoTasks)
-                return JSONResponse({"task_id": task.id})
+                if not nam_calculations:
+                    # Results from an earlier run no longer match this calculation; the rows stay stored.
+                    for nam_obj in project.NAM:
+                        prisma.nam.update(where={"id": nam_obj.id}, data={
+                            relation: {"disconnect": True} for relation in (
+                                "NAM_Result", "NAM_Result_1_5", "NAM_Result_2", "NAM_Result_3", "NAM_Result_4",
+                            )
+                        })
+                return JSONResponse({"task_id": task.id, **({"warnings": warnings} if warnings else {})})
             own_soil = project.NAM[0].use_own_soil_data if len(project.NAM) > 0 else True
             prerequisites = chain(
                 extract_dem.si(project.id, user.id),
