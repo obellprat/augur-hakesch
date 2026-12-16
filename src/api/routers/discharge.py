@@ -30,6 +30,8 @@ router = APIRouter(prefix="/discharge",
 # The view service of the same stack serves this route from its mounted precipitation DB,
 # so no request leaves the Docker network or passes the public Nginx (Basic Auth, base path).
 DEFAULT_PRECIPITATION_URL = "http://view:3000/precipitation/api/location"
+# augur.sqlite holds 0.05 degree cells from 50S to 50N (cell centres at +-49.975).
+PRECIPITATION_MAX_ABS_LATITUDE = 50
 
 CLARK_ZONE_PARAMETERS = {
     "Atyp 1": {'V0_20': 20, 'WSV': 10, 'psi': 0.45, 'alpha': 82},
@@ -136,6 +138,9 @@ def get_idf_precipitation(ProjectId: str, user: User = Depends(get_user)):
     lon, lat = _project_to_wgs84(point.easting, point.northing, point.crs)
     if not (-180 <= lon <= 180 and -90 <= lat <= 90):
         raise HTTPException(status_code=422, detail="Invalid project coordinates")
+    if abs(lat) > PRECIPITATION_MAX_ABS_LATITUDE:
+        # The provider snaps to the nearest grid row, so outside coverage it returns a distant edge cell.
+        raise HTTPException(status_code=422, detail="AUGUR Precipitation has no data for this location")
 
     try:
         url = os.getenv("AUGUR_PRECIPITATION_URL", DEFAULT_PRECIPITATION_URL)

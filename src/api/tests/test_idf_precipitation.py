@@ -119,3 +119,34 @@ def test_idf_lookup_reports_missing_provider_coverage_as_unavailable_data(lookup
     assert "no data for this location" in response.json()["detail"]
     http.return_value.json.assert_not_called()
     assert len(db.mock_calls) == 1
+
+
+@pytest.mark.parametrize("lng,lat", [
+    (100.498888, 13.75831),  # Bangkok
+    (36.782551, -1.28335),  # Nairobi
+    (-46.595701, -23.764942),  # Sao Paulo
+    (0, 50), (0, -50),  # coverage edge
+])
+def test_idf_lookup_accepts_points_inside_rainfall_coverage(lookup, lng, lat):
+    client, project, _, http = lookup
+    project.Point.easting, project.Point.northing = lng, lat
+    http.return_value.json.return_value = provider_payload(137, 169)
+    response = client.get("/discharge/idf-precipitation", params={"ProjectId": "demo"})
+    assert response.status_code == 200
+    assert http.call_args.kwargs["params"] == {"lng": lng, "lat": lat}
+
+
+@pytest.mark.parametrize("lng,lat", [
+    (11.45877, 52.296513),  # Magdeburg: provider would snap 258 km south
+    (-0.1276, 51.5072),  # London
+    (-68.3, -54.8),  # Ushuaia
+    (0, 50.001),
+])
+def test_idf_lookup_rejects_points_outside_rainfall_coverage(lookup, lng, lat):
+    client, project, db, http = lookup
+    project.Point.easting, project.Point.northing = lng, lat
+    response = client.get("/discharge/idf-precipitation", params={"ProjectId": "demo"})
+    assert response.status_code == 422
+    assert "no data for this location" in response.json()["detail"]
+    http.assert_not_called()
+    assert len(db.mock_calls) == 1
