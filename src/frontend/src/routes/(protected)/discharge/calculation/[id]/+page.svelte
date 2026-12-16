@@ -61,17 +61,29 @@
 	}
 
 	const renderChart: Action<HTMLDivElement, Chart> = (node, parameter) => {
+		let instance: ApexCharts | undefined;
+		let destroyed = false;
 		import('apexcharts')
 			.then((module) => module.default)
 			.then((ApexCharts) => {
-				const chart = new ApexCharts(node, parameter.options);
+				// The {#key} block may already have removed this node while apexcharts loaded.
+				if (destroyed) return;
+				instance = new ApexCharts(node, parameter.options);
 				parameter.node = node;
-				parameter.ref = chart;
-				chart.render();
+				parameter.ref = instance;
+				instance.render();
 			});
 		return {
+			update: (next) => {
+				parameter = next;
+				next.ref = instance;
+				instance?.updateOptions(next.options);
+			},
 			destroy: () => {
-				parameter.ref?.destroy();
+				destroyed = true;
+				instance?.destroy();
+				// Keep callers such as showResults() from updating a destroyed chart.
+				if (parameter.ref === instance) parameter.ref = undefined;
 			}
 		};
 	};
