@@ -105,6 +105,7 @@
 	let precipitationChart: Chart | undefined;
 	let selectedLocation: { lat: number; lng: number } | null = null;
 	let precipitationData: any = null;
+	let precipitationError = '';
 	let isLoading = false;
 	let tilesPeriod = 20;
 	let climateChangePeriod = '2030';
@@ -399,10 +400,21 @@
 		isLoading = true;
 		try {
 			const response = await fetch(`${base}/precipitation/api/location?lat=${lat}&lng=${lng}`);
-			precipitationData = await response.json();
+			const body = await response.json().catch(() => null);
+			if (!response.ok) {
+				// The chart and download must not use the error body as rainfall data.
+				precipitationData = null;
+				precipitationChart = undefined;
+				precipitationError = body?.error ?? `Precipitation data is unavailable (HTTP ${response.status})`;
+				return;
+			}
+			precipitationError = '';
+			precipitationData = body;
 			updateChart();
 		} catch (error) {
-			// Error handled silently
+			precipitationData = null;
+			precipitationChart = undefined;
+			precipitationError = 'Precipitation data is unavailable';
 		} finally {
 			isLoading = false;
 		}
@@ -774,6 +786,8 @@
 			<div class="graph-section">
 				{#if precipitationChart}
 					<div use:renderChart={precipitationChart}></div>
+				{:else if precipitationError && !isLoading}
+					<p class="description" role="status">{precipitationError}</p>
 				{/if}
 				{#if isLoading}
 					<div class="loading-spinner">

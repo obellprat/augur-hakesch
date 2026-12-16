@@ -1,10 +1,10 @@
 from fastapi import APIRouter, Depends, Response, HTTPException, UploadFile, File, Query
 from fastapi.responses import FileResponse
-from celery.result import AsyncResult
 from helpers.prisma import prisma
 from helpers.user import get_user
 from prisma.models import User
 from pathlib import Path
+from calculations.terrain import global_geodata_dir
 from shapely.geometry import Point
 import geopandas as gpd
 import zipfile
@@ -37,12 +37,6 @@ async def check_valid_region(
     point = Point(x, y)
     is_valid = bool(gdf.intersects(point).any())
     return {"valid": is_valid}
-
-
-@router.get("/{task_id}")
-def get_file(task_id):
-    task_result = AsyncResult(task_id)
-    return Response(content=task_result.result, media_type="application/zip")
 
 
 @router.get("/catchment/{project_id}")
@@ -101,7 +95,9 @@ async def download_isozones_tif(project_id: str, user: User = Depends(get_user))
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    tif_path = Path("data") / str(user.id) / project_id / "isozones_cog.tif"
+    global_dir = global_geodata_dir(user.id, project.id)
+    project_dir = global_dir if global_dir.is_dir() else global_dir.parent
+    tif_path = project_dir / "isozones_cog.tif"
     if not tif_path.exists():
         raise HTTPException(status_code=404, detail="isozones_cog.tif not found")
 

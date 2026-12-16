@@ -1,5 +1,4 @@
 from fastapi import FastAPI, Request
-from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 import os
@@ -72,7 +71,6 @@ excluded_routes = [
     "/docs",
     "/openapi.json",
     "/api/openapi.json",
-    "/data",
     "/version",
     "/netcdf",
 ]
@@ -85,8 +83,6 @@ setup_keycloak_middleware(
     user_mapper=map_user,
     scope_mapper=_scope_mapper,
 )
-
-app.mount("/data", StaticFiles(directory="data"), name="data")
 
 origins = [
     "*",

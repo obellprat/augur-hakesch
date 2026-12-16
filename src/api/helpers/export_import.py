@@ -26,6 +26,10 @@ PROJECT_FILES = [
     "soil.dbf",
     "soil.prj",
 ]
+GLOBAL_GEODATA_FILES = tuple(
+    f"global_geodata/{name}"
+    for name in ("dem.tif", "d8.tif", "isozones_cog.tif", "time_values.tif", "catchment.geojson", "branches.geojson")
+)
 
 
 def _get_project_data_dir(user_id: int, project_id: str) -> Path:
@@ -187,7 +191,8 @@ def export_project(project_id: str, user_id: int) -> bytes:
     files_in_archive = []
     file_data: dict[str, bytes] = {}
 
-    for fname in PROJECT_FILES:
+    project_files = [*PROJECT_FILES, *GLOBAL_GEODATA_FILES] if project.Point.crs == "EPSG:4326" else PROJECT_FILES
+    for fname in project_files:
         fpath = project_dir / fname
         if fpath.exists():
             files_in_archive.append(fname)
@@ -244,6 +249,23 @@ def import_project(zip_bytes: bytes, user_id: int) -> dict:
         Path(tmp_path).unlink(missing_ok=True)
 
     proj = export_data["project"]
+    point_data = proj.get("Point") or {}
+    point_crs = point_data.get("crs", "EPSG:2056")
+    if point_crs not in ("EPSG:2056", "EPSG:4326"):
+        raise ValueError("Unsupported project point CRS")
+    northing = float(point_data.get("northing", 0))
+    easting = float(point_data.get("easting", 0))
+    if point_crs == "EPSG:4326" and not (-180 <= easting <= 180 and -80 <= northing <= 84):
+        raise ValueError("Project point is outside WGS84 UTM coverage")
+
+    allowed_files = set(PROJECT_FILES)
+    if point_crs == "EPSG:4326":
+        allowed_files.update(GLOBAL_GEODATA_FILES)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        archive_files = [name for name in zf.namelist() if name.startswith("files/") and not name.endswith("/")]
+        if any(name[6:] not in allowed_files for name in archive_files):
+            raise ValueError("Invalid export: unexpected project file")
+
     annualities_export = export_data.get("annualities", [])
     zone_params_export = export_data.get("zone_parameters", [])
     wb_modes_export = export_data.get("water_balance_modes", [])
@@ -297,11 +319,11 @@ def import_project(zip_bytes: bytes, user_id: int) -> dict:
             )
 
     # Create Point
-    point_data = proj.get("Point") or {}
     point = prisma.point.create(
         data={
-            "northing": float(point_data.get("northing", 0)),
-            "easting": float(point_data.get("easting", 0)),
+            "northing": northing,
+            "easting": easting,
+            "crs": point_crs,
         }
     )
 
@@ -564,11 +586,9 @@ def import_project(zip_bytes: bytes, user_id: int) -> dict:
     project_dir.mkdir(parents=True, exist_ok=True)
 
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        for name in zf.namelist():
-            if name.startswith("files/") and not name.endswith("/"):
-                fname = name[6:]  # strip "files/"
-                target = project_dir / fname
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(zf.read(name))
+        for name in archive_files:
+            target = project_dir / name[6:]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(zf.read(name))
 
     return {"project_id": new_project_id, "title": project.title}

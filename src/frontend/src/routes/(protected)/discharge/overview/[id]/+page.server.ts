@@ -1,23 +1,17 @@
-import { getProjectById, updateProject, deleteProject } from '$lib/server/project';
-import { redirectIfDischargeMigrated } from '$lib/server/dischargeMigration';
-import { error } from '@sveltejs/kit';
-import { fail, redirect } from '@sveltejs/kit';
-import type { Actions } from './$types';
+import {
+	deleteProjects,
+	getProjectById,
+	handleMissingProjectRecord,
+	requireProjectUser
+} from '$lib/server/project';
+import { prisma } from '$lib/prisma';
+import { readProjectCoordinates, WGS84 } from '$lib/projectCoordinates';
+import { error, fail, redirect } from '@sveltejs/kit';
+import type { Actions, PageServerLoad } from './$types';
 import { base } from '$app/paths';
-import { browser } from '$app/environment';
-import { page } from '$app/state';
-
-export const load = async ({ params }) => {
-	redirectIfDischargeMigrated();
-
-	if (browser) {
-		if (!page.data.session?.user?.name) {
-			redirect(303, `./login?redirect_url=` + page.url.href + '/discharge');
-		}
-	}
-
-	const { id } = params;
-	const project = await getProjectById(id);
+export const load: PageServerLoad = async ({ params, parent }) => {
+	const { userId } = await parent();
+	const project = await getProjectById(params.id, userId);
 
 	if (!project) {
 		error(404, 'Project not found');
@@ -29,39 +23,63 @@ export const load = async ({ params }) => {
 };
 
 export const actions = {
-	update: async ({ request }) => {
-		const formData = Object.fromEntries(await request.formData());
-		const { title, id, description, easting, northing } = formData as unknown as {
-			title: string | undefined;
-			id: string | undefined;
-			description: string | undefined;
-			easting: number | undefined;
-			northing: number | undefined;
-		};
-		if (!title || !id) {
-			return fail(400, { message: 'Missing required fields' });
+	update: async ({ request, params, locals }) => {
+		const userId = await requireProjectUser(locals);
+		const where = { id: params.id, userId };
+		const project = await prisma.project.findUnique({ where, include: { Point: true } });
+		if (!project) error(404, 'Project not found');
+
+		const form = await request.formData();
+		const title = form.get('title');
+		const description = form.get('description');
+		const point = readProjectCoordinates(form, project.Point.crs);
+		if (typeof title !== 'string' || !title.trim()) {
+			return fail(400, { message: 'page.discharge.create.missingTitle' });
 		}
-
-		const updatedProject = await updateProject(id, {
-			title,
-			description,
-			Point: {
-				update: {
-					easting: Number(easting),
-					northing: Number(northing)
+		if (!point) {
+			return fail(400, {
+				message:
+					project.Point.crs === WGS84
+						? 'page.discharge.overview.invalidGlobalCoordinates'
+						: 'page.discharge.overview.invalidRegionMessage'
+			});
+		}
+		const moved =
+			point.easting !== project.Point.easting || point.northing !== project.Point.northing;
+		if (moved && project.isozones_running) {
+			return fail(409, { message: 'page.discharge.overview.isozonesRunning' });
+		}
+		const sharedPoint =
+			moved &&
+			(await prisma.project.findFirst({
+				where: { pointId: project.pointId, id: { not: project.id } },
+				select: { id: true }
+			}));
+		try {
+			await prisma.project.update({
+				where,
+				data: {
+					title,
+					description: typeof description === 'string' ? description : '',
+					Point: moved
+						? sharedPoint
+							? { create: { ...point, crs: project.Point.crs } }
+							: {
+									update: {
+										where: { id: project.pointId, Project: { every: { id: project.id } } },
+										data: point
+									}
+								}
+						: undefined
 				}
-			}
-		});
-
-		//redirect(302, `${base}/discharge/overview/${updatedProject.id}`);
+			});
+		} catch (cause) {
+			handleMissingProjectRecord(cause);
+		}
 	},
-	delete: async ({ request }) => {
-		const formData = Object.fromEntries(await request.formData());
-		const { id, userid } = formData as unknown as {
-			id: string | undefined;
-			userid: string;
-		};
-		await deleteProject(id!, parseInt(userid));
+	delete: async ({ params, locals }) => {
+		const userId = await requireProjectUser(locals);
+		await deleteProjects([params.id], userId);
 		redirect(302, `${base}/discharge`);
 	}
 } satisfies Actions;

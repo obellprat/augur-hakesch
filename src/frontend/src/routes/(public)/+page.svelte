@@ -1,13 +1,9 @@
 <script lang="ts">
 	import pageTitle from '$lib/page/pageTitle';
 	import { _ } from 'svelte-i18n';
-	import { page } from '$app/state';
 	import { base } from '$app/paths';
-	import { CLIMAQVA_URL } from '$lib/dischargeMigration';
-	import DischargeMigrationNotice from '$lib/components/DischargeMigrationNotice.svelte';
 
 	$pageTitle = $_('page.dashboard.title');
-	let dischargeMigrated = $derived(Boolean(page.data.dischargeMigrated));
 </script>
 
 <svelte:head>
@@ -81,48 +77,14 @@
 					alt={$_('page.discharge.nav')}
 				/>
 				<div class="card-body d-flex flex-column">
-					<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
-						<h3 class="card-title mb-0">{$_('page.discharge.nav')}</h3>
-						<span
-							class={[
-								'badge',
-								dischargeMigrated
-									? 'bg-info-subtle text-info'
-									: 'bg-warning-subtle text-warning'
-							]}
-						>
-							{dischargeMigrated
-								? $_('page.discharge.migration.badgeAfter')
-								: $_('page.discharge.migration.badgeBefore')}
-						</span>
-					</div>
+					<h3 class="card-title">{$_('page.discharge.nav')}</h3>
 					<p class="card-text">
 						{$_('page.dashboard.dischargedesc')}
 					</p>
-					<DischargeMigrationNotice
-						migrated={dischargeMigrated}
-						compact={true}
-						showCta={false}
-						className="mb-3"
-					/>
-					<div class="mt-auto d-flex flex-wrap gap-2">
-						{#if dischargeMigrated}
-							<a href={CLIMAQVA_URL} class="btn btn-primary stretched-link">
-								{$_('page.discharge.migration.ctaClimaQva')}
-								<i class="ti ti-external-link ms-1" aria-hidden="true"></i>
-							</a>
-						{:else}
-							<a href="{base}/discharge" class="btn btn-primary">{$_('page.general.start')}</a>
-							<a
-								href={CLIMAQVA_URL}
-								class="btn btn-outline-primary"
-								target="_blank"
-								rel="noopener noreferrer"
-							>
-								{$_('page.discharge.migration.ctaClimaQva')}
-								<i class="ti ti-external-link ms-1" aria-hidden="true"></i>
-							</a>
-						{/if}
+					<div class="mt-auto">
+						<a href="{base}/discharge" class="btn btn-primary stretched-link"
+							>{$_('page.general.start')}</a
+						>
 					</div>
 				</div>
 				<!-- end card-body-->

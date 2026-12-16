@@ -1,0 +1,3 @@
+ALTER TABLE "Point"
+    ADD COLUMN "crs" TEXT NOT NULL DEFAULT 'EPSG:2056',
+    ADD CONSTRAINT "Point_crs_check" CHECK ("crs" IN ('EPSG:2056', 'EPSG:4326'));

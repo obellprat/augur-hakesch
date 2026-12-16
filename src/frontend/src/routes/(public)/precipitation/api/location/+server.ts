@@ -9,6 +9,9 @@ export async function GET({ url }) {
 	const dbResult = await selectLocation(lat, lng);
 	// const parsedResult = JSON.parse(dbResult.data);
 	console.log(dbResult);
+	if (!dbResult) {
+		return json({ error: 'No precipitation data for this location' }, { status: 404 });
+	}
 
 	return json(dbResult);
 }
@@ -66,7 +69,7 @@ async function selectLocation(lat: number, lng: number) {
 		db.close();
 
 		if (!result) {
-			throw new Error('No precipitation data found for the closest location');
+			return null;
 		}
 
 		const years: number[] = [2030, 2050, 2090];

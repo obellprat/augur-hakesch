@@ -3,9 +3,11 @@
 	import type { ActionData, PageServerData } from './$types';
 	import { onMount, onDestroy } from 'svelte';
 	import { currentProject } from '$lib/state.svelte';
-	import { enhance } from '$app/forms';
+	import { deserialize, enhance } from '$app/forms';
 	import { base } from '$app/paths';
 	import { invalidateAll } from '$app/navigation';
+	import { isGlobalTerrainPoint, LV95, WGS84 } from '$lib/projectCoordinates';
+	import { ApiResponseError, apiError, apiErrorText } from '$lib/apiError';
 
 	import GeoJSON from 'ol/format/GeoJSON.js';
 	import { Map, View, Feature } from 'ol';
@@ -17,12 +19,12 @@
 	import Fill from 'ol/style/Fill';
 	import CircleStyle from 'ol/style/Circle.js';
 	import Style from 'ol/style/Style';
-	import { XYZ } from 'ol/source';
+	import { OSM, XYZ } from 'ol/source';
 	import { defaults as defaultControls, ScaleLine } from 'ol/control';
 	import { register } from 'ol/proj/proj4';
+	import { fromLonLat, toLonLat } from 'ol/proj';
 	import proj4 from 'proj4';
 	import '../../../../../../node_modules/ol/ol.css';
-	import type { Coordinate } from 'ol/coordinate';
 
 	import { UmamiAnalytics, trackEvent } from '@lukulent/svelte-umami';
 
@@ -32,13 +34,27 @@
 	let { data, form }: { data: PageServerData; form: ActionData } = $props();
 	$pageTitle = $_('page.discharge.overview.discharge-projekt') + ': ' + data.project.title;
 
-	let northing = $derived(data.project.Point.northing);
-	let easting = $derived(data.project.Point.easting);
+	let projectId = $derived(data.project.id);
+	let savedNorthing = $derived(data.project.Point.northing);
+	let savedEasting = $derived(data.project.Point.easting);
+	let northing = $derived(savedNorthing);
+	let easting = $derived(savedEasting);
+	let isGlobal = $derived(data.project.Point.crs === WGS84);
 
 	let title = $derived(data.project.title);
 	let description = $derived(data.project.description);
 	let geojson = $derived(data.project.catchment_geojson);
 	let branches_geojson = $derived(data.project.branches_geojson);
+	let hasCurrentGeodata = $derived.by(() => {
+		if (!data.project.isozones_taskid) return false;
+		if (!isGlobal) return true;
+		try {
+			const source = JSON.parse(geojson)?.source_point;
+			return source?.crs === WGS84 && source.easting === savedEasting && source.northing === savedNorthing;
+		} catch {
+			return false;
+		}
+	});
 
 	currentProject.title = data.project.title;
 	currentProject.id = data.project.id;
@@ -101,6 +117,7 @@
 	}
 
 	async function checkValidRegion(x: number, y: number): Promise<boolean> {
+		if (isGlobal) return isGlobalTerrainPoint(x, y);
 		const response = await fetch(
 			env.PUBLIC_HAKESCH_API_PATH + `/file/check-valid-region?x=${x}&y=${y}`,
 			{
@@ -121,21 +138,28 @@
 		if (geoTaskInFlight || data.project.isozones_running) {
 			return;
 		}
+		geoTaskInFlight = true;
 		try {
 			const isValid = await checkValidRegion(easting, northing);
 			if (!isValid) {
+				geoTaskInFlight = false;
 				const jq = (globalThis as any).$;
 				if (jq) {
-					jq('#generate-modal').modal('hide');
 					jq('#invalid-region-modal').modal('show');
 				}
 				return;
 			}
 
-			await fetch('?/update', {
+			const saved = await fetch('?/update', {
 				body: new FormData(document.getElementById('project-form') as HTMLFormElement),
-				method: 'post'
+				method: 'post',
+				headers: { accept: 'application/json', 'x-sveltekit-action': 'true' }
 			});
+			const result = deserialize(await saved.text());
+			if (result.type !== 'success') {
+				const message = result.type === 'failure' && result.data?.message;
+				throw new Error(typeof message === 'string' ? $_(message) : `Save returned HTTP ${saved.status}`);
+			}
 			await safeInvalidateAll();
 			const response = await fetch(
 				env.PUBLIC_HAKESCH_API_PATH +
@@ -149,13 +173,12 @@
 				}
 			);
 			if (!response.ok) {
-				throw new Error(`API returned status ${response.status}`);
+				throw await apiError(response);
 			}
 			const payload = await response.json();
 			if (!payload?.task_id) {
 				throw new Error($_('page.discharge.overview.api-without-task_id'));
 			}
-			geoTaskInFlight = true;
 			const actTime = new Date();
 			const progressTextEl = document.getElementById('progresstext');
 			if (progressTextEl) {
@@ -164,19 +187,18 @@
 			const jq = (globalThis as any).$;
 			if (jq) {
 				jq('.progress-bar').css('width', '0%').attr('aria-valuenow', 0);
+				jq('#generate-modal').modal('show');
 			}
 			getStatus(payload.task_id);
 		} catch (error) {
 			geoTaskInFlight = false;
 			console.error('calculateGeodatas failed', error);
-			const detail = error instanceof Error ? error.message : '';
-			showApiErrorModal(detail);
+			showApiErrorModal(error);
 		}
 	}
 
-	function showApiErrorModal(detail?: string) {
-		const fallback = getApiErrorFallback();
-		apiErrorMessage = detail ? `${fallback} (${detail})` : fallback;
+	function showApiErrorModal(error: unknown) {
+		apiErrorMessage = apiErrorText(error, getApiErrorFallback());
 		const jq = (globalThis as any).$;
 		if (jq) {
 			jq('#generate-modal').modal('hide');
@@ -196,6 +218,11 @@
 			.then((response) => response.json())
 			.then((res) => {
 				if (!isMounted) return;
+				if (res.task_status === 'FAILURE') {
+					geoTaskInFlight = false;
+					showApiErrorModal(new ApiResponseError(res.task_result));
+					return;
+				}
 				
 				// write out the state
 				const actTime = new Date();
@@ -221,12 +248,6 @@
 						html = qw
 							? `${$_('page.discharge.overview.recalculating')} <br /> ${qw}`
 							: $_('page.discharge.overview.recalculating');
-					} else if (res.task_status == 'FAILURE') {
-						geoTaskInFlight = false;
-						html =
-							$_('page.discharge.overview.errorrecalculating') +
-							'Fehler: ' +
-							obj.text;
 					} else if (res.task_status == 'SUCCESS') {
 						geoTaskInFlight = false;
 						html = $_('page.discharge.overview.geodatasuccess');
@@ -260,10 +281,6 @@
 						}).catch(() => {
 							pendingCatchmentModalCheck = false;
 						});
-						if (isMounted) {
-							addIsozones();
-							addBranches();
-						}
 					}
 					if (isMounted) {
 						const progressTextEl = document.getElementById('progresstext');
@@ -274,12 +291,7 @@
 				} catch (e) {
 					console.log(e);
 				}
-				const taskStatus = res.task_status;
-				if (taskStatus === 'SUCCESS') {
-				}
-				if (taskStatus === 'SUCCESS' || taskStatus === 'FAILURE') {
-					return false;
-				}
+				if (res.task_status === 'SUCCESS') return;
 
 				if (isMounted) {
 					statusCheckTimeout = setTimeout(function () {
@@ -293,13 +305,19 @@
 			});
 	}
 
+	function removeMapLayer(name: string) {
+		const layer = map.getLayers().getArray().find((layer) => layer.get('name') === name);
+		if (layer) map.removeLayer(layer);
+	}
+
 	function addCatchment() {
-		if (!geojson || !map) return;
+		removeMapLayer('catchment');
+		if (!hasCurrentGeodata || !geojson) return;
 		
 		try {
 			const catchmentSource = new VectorSource({
 				features: new GeoJSON().readFeatures(geojson, {
-					dataProjection: 'EPSG:2056',
+					dataProjection: isGlobal ? WGS84 : LV95,
 					featureProjection: map.getView().getProjection()
 				})
 			});
@@ -319,12 +337,6 @@
 				})
 			});
 
-			map.getLayers().forEach((layer) => {
-				if (layer && layer.get('name') && layer.get('name') == 'catchment') {
-					map.removeLayer(layer);
-				}
-			});
-
 			map.addLayer(catchmentLayer);
 			
 			// Fit the map view to show the entire catchment with padding
@@ -342,12 +354,13 @@
 	}
 
 	function addBranches() {
-		if (!branches_geojson || !map) return;
+		removeMapLayer('branches');
+		if (!hasCurrentGeodata || !branches_geojson) return;
 		
 		try {
 			const branchesSource = new VectorSource({
 				features: new GeoJSON().readFeatures(branches_geojson, {
-					dataProjection: 'EPSG:2056',
+					dataProjection: isGlobal ? WGS84 : LV95,
 					featureProjection: map.getView().getProjection()
 				})
 			});
@@ -366,12 +379,6 @@
 				})
 			});
 
-			map.getLayers().forEach((layer) => {
-				if (layer && layer.get('name') && layer.get('name') == 'branches') {
-					map.removeLayer(layer);
-				}
-			});
-
 			map.addLayer(branchesLayer);
 		} catch (error) {
 			// GeoJSON might be empty or invalid, just log and continue
@@ -380,19 +387,8 @@
 	}
 
 	function addIsozones() {
-		if (!map) return;
-		
-		// Only load isozones if they exist (not empty taskid and not currently running)
-		// This prevents trying to load the file when it doesn't exist yet
-		if (!data.project.isozones_taskid || data.project.isozones_taskid === '' || data.project.isozones_running) {
-			// Remove existing isozone layer if it exists
-			map.getLayers().forEach((layer) => {
-				if (layer && layer.get('name') && layer.get('name') == 'isozone') {
-					map.removeLayer(layer);
-				}
-			});
-			return;
-		}
+		removeMapLayer('isozone');
+		if (!hasCurrentGeodata || data.project.isozones_running) return;
 		
 		// Set up a temporary unhandled rejection handler to suppress GeoTIFF errors
 		// The GeoTIFF source may fail to load if the file doesn't exist, which is expected
@@ -421,16 +417,12 @@
 			const isozone_source = new GeoTIFF({
 				sources: [
 					{
-						url:
-							env.PUBLIC_HAKESCH_API_PATH +
-							'/data/' +
-							data.session.myuser.id +
-							'/' +
-							data.project.id +
-							'/isozones_cog.tif?rndstr=' +
-							Date.now()
+						url: `${env.PUBLIC_HAKESCH_API_PATH}/file/isozones/${projectId}?task=${data.project.isozones_taskid}`,
+						// The writer stores NoData as NaN but declares nodata=0, which never masks those pixels.
+						nodata: NaN
 					}
 				],
+				sourceOptions: { headers: { Authorization: 'Bearer ' + data.session.access_token } },
 				normalize: false
 			});
 
@@ -444,15 +436,21 @@
 				opacity: 0.8,
 				style: {
 					color: [
-						'interpolate',
-						['linear'],
-						['band', 1],
-						-1, // undefined
+						'case',
+						// Band 2 is the nodata alpha band, which a custom color would otherwise ignore.
+						['==', ['band', 2], 0],
 						[0, 0, 0, 0],
-						0, // undefined
-						[255, 0, 0],
-						5,
-						[255, 210, 210]
+						[
+							'interpolate',
+							['linear'],
+							['band', 1],
+							-1, // undefined
+							[0, 0, 0, 0],
+							0, // undefined
+							[255, 0, 0],
+							5,
+							[255, 210, 210]
+						]
 					]
 				}
 			});
@@ -463,12 +461,6 @@
 			});
 			
 			isozone.set('name', 'isozone');
-
-			map.getLayers().forEach((layer) => {
-				if (layer && layer.get('name') && layer.get('name') == 'isozone') {
-					map.removeLayer(layer);
-				}
-			});
 
 			map.addLayer(isozone);
 			
@@ -539,15 +531,14 @@
 		);
 	}
 
-onMount(async () => {
+	onMount(() => {
 		const stroke = new Stroke({ color: 'black', width: 2 });
 		const fill = new Fill({ color: 'blue' });
-		var vectorSource = new VectorSource({});
+		const marker = new Feature<Point>();
 
-		var vectorLayer = new VectorLayer({
-			name: 'Pourpoint',
+		const vectorLayer = new VectorLayer({
 			zIndex: 100,
-			source: vectorSource,
+			source: new VectorSource({ features: [marker], wrapX: false }),
 			style: new Style({
 				image: new CircleStyle({
 					radius: 7,
@@ -557,38 +548,19 @@ onMount(async () => {
 			})
 		});
 
-		function addMarker(coordinates: Coordinate) {
-			var marker = new Feature(new Point(coordinates));
-			var zIndex = 1;
-
-			map.getLayers().forEach((layer) => {
-				if (layer && layer.get('name') && layer.get('name') == 'Pourpoint') {
-					map.removeLayer(layer);
-				}
-			});
-			vectorSource = new VectorSource({});
-			vectorSource.addFeature(marker);
-			vectorLayer.setSource(vectorSource);
-			map.addLayer(vectorLayer);
-		}
-
 		proj4.defs(
-			'EPSG:2056',
+			LV95,
 			'+proj=somerc +lat_0=46.95240555555556 +lon_0=7.439583333333333 +k_0=1 +x_0=2600000 +y_0=1200000 +ellps=bessel +towgs84=674.374,15.056,405.346,0,0,0,0 +units=m +no_defs'
 		);
 		register(proj4);
 
-		const backgroundLayer = new TileLayer({
-			source: new XYZ({
-				url: `https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.pixelkarte-farbe/default/current/3857/{z}/{x}/{y}.jpeg`
-			})
+		const backgroundLayer = new TileLayer<XYZ>();
+		const swissTiles = new XYZ({
+			url: 'https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.pixelkarte-farbe/default/current/3857/{z}/{x}/{y}.jpeg',
+			// The 3857_19 tile matrix ends at z19; deeper tiles return HTTP 400, so OpenLayers upscales z19.
+			maxZoom: 19
 		});
-
-		const view = new View({
-			projection: 'EPSG:2056',
-			center: [easting, northing],
-			zoom: 14
-		});
+		const globalTiles = new OSM({ wrapX: false });
 
 		map = new Map({
 			target: 'map',
@@ -597,12 +569,23 @@ onMount(async () => {
 					units: 'metric'
 				})
 			]),
-			layers: [backgroundLayer, vectorLayer],
-			view: view
+			layers: [backgroundLayer, vectorLayer]
 		});
 
-		addMarker([easting, northing]);
-		//addCatchment();
+		$effect(() => {
+			backgroundLayer.setSource(isGlobal ? globalTiles : swissTiles);
+			const center = [savedEasting, savedNorthing];
+			map.setView(new View({
+				projection: isGlobal ? 'EPSG:3857' : LV95,
+				center: isGlobal ? fromLonLat(center) : center,
+				zoom: 14
+			}));
+		});
+
+		$effect(() => {
+			const coordinates = [easting, northing];
+			marker.setGeometry(new Point(isGlobal ? fromLonLat(coordinates) : coordinates));
+		});
 
 		$effect(() => {
 			addIsozones();
@@ -610,12 +593,17 @@ onMount(async () => {
 			addBranches();
 		});
 
-		map.on('singleclick', function (e) {
-			northing = Math.round(e.coordinate[1]);
-			easting = Math.round(e.coordinate[0]);
-			addMarker([easting, northing]);
-
-			globalThis.$('#recalculate-modal').modal('show');
+		map.on('singleclick', ({ coordinate }) => {
+			if (geoCalculateDisabled) return;
+			const [x, y] = isGlobal ? toLonLat(coordinate) : coordinate;
+			const jq = (globalThis as any).$;
+			if (isGlobal && !isGlobalTerrainPoint(x, y)) {
+				jq?.('#invalid-region-modal').modal('show');
+				return;
+			}
+			easting = isGlobal ? Number(x.toFixed(6)) : Math.round(x);
+			northing = isGlobal ? Number(y.toFixed(6)) : Math.round(y);
+			jq?.('#recalculate-modal').modal('show');
 		});
 
 		if (!data.project.isozones_taskid || data.project.isozones_taskid === '') {
@@ -624,6 +612,7 @@ onMount(async () => {
 				jq('#missinggeodata-modal').modal('show');
 			}
 		}
+		return () => map.setTarget(undefined);
 	});
 
 	onDestroy(() => {
@@ -733,8 +722,6 @@ onMount(async () => {
 										type="button"
 										class="btn btn-primary"
 										data-bs-dismiss="modal"
-										data-bs-toggle="modal"
-										data-bs-target="#generate-modal"
 										disabled={geoCalculateDisabled}
 										onclick={calculateGeodatas} data-umami-event="recalculate-modal-yes">{$_('page.general.yes')}</button
 									><button type="button" class="btn btn-light" data-bs-dismiss="modal">{$_('page.general.no')}</button>
@@ -771,8 +758,6 @@ onMount(async () => {
 										type="button"
 										class="btn btn-primary"
 										data-bs-dismiss="modal"
-										data-bs-toggle="modal"
-										data-bs-target="#generate-modal"
 										disabled={geoCalculateDisabled}
 										onclick={calculateGeodatas} data-umami-event="missinggeodata-modal-calculate"
 									>
@@ -888,8 +873,6 @@ onMount(async () => {
 								onclick={calculateGeodatas}
 								data-umami-event="calculate-geodata-dropdown"
 								class="dropdown-item"
-								data-bs-toggle="modal"
-								data-bs-target="#generate-modal"
 								disabled={geoCalculateDisabled}
 								title={$_('page.discharge.overview.calculateGeodata')}
 								aria-label={$_('page.discharge.overview.calculateGeodata')}
@@ -947,8 +930,6 @@ onMount(async () => {
 							type="button"
 							onclick={calculateGeodatas} data-umami-event="calculate-geodata-button"
 							class="btn btn-sm btn-icon btn-ghost-primary d-flex"
-							data-bs-toggle="modal"
-							data-bs-target="#generate-modal"
 							disabled={geoCalculateDisabled}
 							title={$_('page.discharge.overview.calculateGeodata')}
 							aria-label={$_('page.discharge.overview.calculateGeodata')}
@@ -1023,14 +1004,17 @@ onMount(async () => {
 							>
 							<textarea class="form-control" name="description" rows="2">{description}</textarea>
 						</div>
+						{#if form?.message}
+							<p class="text-danger" role="alert">{$_(form.message)}</p>
+						{/if}
 
 						<div class="card border-secondary border mt-3">
 							<div class="card-body">
 								<h3 class="card-title">{$_('page.discharge.geodata')}</h3>
-								{#if data.project.isozones_taskid === ''}
-									<p>{$_('page.discharge.overview.missingGeodata')}</p>
-								{:else if data.project.isozones_running}
+								{#if data.project.isozones_running}
 									<p>{$_('page.discharge.overview.isozonesRunning')}</p>
+								{:else if !hasCurrentGeodata}
+									<p>{$_('page.discharge.overview.missingGeodata')}</p>
 								{:else}
 									<div class="row g-2">
 										<div class="col-5 fw-semibold">
@@ -1120,7 +1104,10 @@ onMount(async () => {
 					</div>
 					<div class="col-md-8">
 						<div class="py-2">
-							{$_('page.discharge.overview.pourpoint')}: {northing} // {easting}
+							{$_('page.discharge.overview.pourpoint')}:
+							{$_(isGlobal ? 'page.discharge.overview.latitude' : 'page.discharge.overview.northing')} {northing}
+							/
+							{$_(isGlobal ? 'page.discharge.overview.longitude' : 'page.discharge.overview.easting')} {easting}
 							<input
 								type="hidden"
 								name="easting"
@@ -1178,8 +1165,6 @@ onMount(async () => {
 						>{$_('page.general.cancel')}</button
 					>
 					<form method="POST" action="?/delete">
-						<input type="hidden" name="id" value={data.project.id} />
-						<input type="hidden" name="userid" value={data.session?.myuser.id} />
 						<button type="submit" class="btn btn-warning">{$_('page.general.delete')}</button>
 					</form>
 				</div>

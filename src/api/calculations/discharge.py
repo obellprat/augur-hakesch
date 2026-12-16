@@ -5,7 +5,7 @@ from rio_cogeo.cogeo import cog_translate
 from rio_cogeo.profiles import cog_profiles
 from rasterio.io import MemoryFile
 import rasterio
-from pysheds.view import Raster,View
+from pysheds.view import Raster, View, ViewFinder
 from scipy.ndimage import gaussian_filter
 import geopandas as gpd
 from shapely import geometry, ops
@@ -14,6 +14,12 @@ import os
 import shutil
 from prisma import Prisma
 from calculations.calculations import app
+from calculations.terrain import (
+    D8_DIRECTIONS, build_online_terrain, delineate_catchment, global_geodata_dir,
+    write_online_terrain,
+)
+from calculations.worldcover import load_geodata_worldcover
+from rasterio.warp import transform_geom
 try:
     from prisma.engine.errors import EngineConnectionError
 except ImportError:
@@ -33,6 +39,8 @@ import pyproj
 import time
 import random
 import threading
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from calculations.calculations import app
 
@@ -164,7 +172,8 @@ def modifizierte_fliesszeit(self,
     TB_start=10,    # Initial value for TB [min]
     istep=0.1,        # Step size for TB [min]
     tol=1,          # Convergence tolerance [mm]
-    max_iter=100000
+    max_iter=100000,
+    *, point_crs="EPSG:2056",
 ):
     result_data = {}    
     if x == 2.3 or x == 100 or x == 20:
@@ -175,7 +184,7 @@ def modifizierte_fliesszeit(self,
             P_high_24h,
             rp_low,
             rp_high,  
-            x, Vo20, L, delta_H, psi, E, mod_fliesszeit_id, project_easting, project_northing, cc_degree, climate_scenario, TB_start, istep, tol, max_iter)
+            x, Vo20, L, delta_H, psi, E, mod_fliesszeit_id, project_easting, project_northing, cc_degree, climate_scenario, TB_start, istep, tol, max_iter, point_crs=point_crs)
     elif x == 30 or x == 300:
         result_data_20 = modifizierte_fliesszeit_standardVo(self, 
             P_low_1h,
@@ -184,7 +193,7 @@ def modifizierte_fliesszeit(self,
             P_high_24h,
             rp_low,
             rp_high,  
-            20, Vo20, L, delta_H, psi, E, mod_fliesszeit_id, project_easting, project_northing, cc_degree, climate_scenario, TB_start, istep, tol, max_iter)
+            20, Vo20, L, delta_H, psi, E, mod_fliesszeit_id, project_easting, project_northing, cc_degree, climate_scenario, TB_start, istep, tol, max_iter, point_crs=point_crs)
         result_data_100 = modifizierte_fliesszeit_standardVo(self, 
             P_low_1h,
             P_high_1h,
@@ -192,7 +201,7 @@ def modifizierte_fliesszeit(self,
             P_high_24h,
             rp_low,
             rp_high,  
-            100, Vo20, L, delta_H, psi, E, mod_fliesszeit_id, project_easting, project_northing, cc_degree, climate_scenario, TB_start, istep, tol, max_iter)
+            100, Vo20, L, delta_H, psi, E, mod_fliesszeit_id, project_easting, project_northing, cc_degree, climate_scenario, TB_start, istep, tol, max_iter, point_crs=point_crs)
         hq = loglog_interp_targets(20, result_data_20['HQ'], 100, result_data_100['HQ'])
         result_data = {
             "HQ": hq[int(x)],
@@ -279,7 +288,8 @@ def modifizierte_fliesszeit_standardVo(self,
     TB_start=10,    # Initial value for TB [min]
     istep=0.1,        # Step size for TB [min]
     tol=1,          # Convergence tolerance [mm]
-    max_iter=100000
+    max_iter=100000,
+    *, point_crs="EPSG:2056",
 ):
     # Map climate scenario to cc_degree if not explicitly set
     scenario_to_degree = {
@@ -298,7 +308,7 @@ def modifizierte_fliesszeit_standardVo(self,
     cc_factor = 0.0
     try:
         if project_easting is not None and project_northing is not None:
-            lon, lat = _project_to_wgs84(project_easting, project_northing)
+            lon, lat = _project_to_wgs84(project_easting, project_northing, point_crs)
             #cc_factor = _load_cc_factor(lon, lat, cc_degree)
             cc_factor = _load_cc_factor_simple(cc_degree)
     except Exception:
@@ -386,7 +396,8 @@ def koella(self,
     TB_start=10,            # Start value for TB [min]
     tol=1,                  # Convergence tolerance [mm]
     istep=0.1,                # Step size for TB [min]
-    max_iter=100000            # Max. iterations
+    max_iter=100000,           # Max. iterations
+    *, point_crs="EPSG:2056",
 ):
     result_data = {}    
     if x == 2.3 or x == 100 or x == 20:
@@ -397,7 +408,7 @@ def koella(self,
             P_high_24h,
             rp_low,
             rp_high,  
-            x, Vo20, Lg, E, glacier_area, koella_id, project_easting, project_northing, cc_degree, climate_scenario, rs, snow_melt, TB_start, tol, istep, max_iter)
+            x, Vo20, Lg, E, glacier_area, koella_id, project_easting, project_northing, cc_degree, climate_scenario, rs, snow_melt, TB_start, tol, istep, max_iter, point_crs=point_crs)
     elif x == 30 or x == 300:
         result_data_20 = koella_standardVo(self, 
             P_low_1h,
@@ -406,7 +417,7 @@ def koella(self,
             P_high_24h,
             rp_low,
             rp_high,  
-            20, Vo20, Lg, E, glacier_area, koella_id, project_easting, project_northing, cc_degree, climate_scenario, rs, snow_melt, TB_start, tol, istep, max_iter)
+            20, Vo20, Lg, E, glacier_area, koella_id, project_easting, project_northing, cc_degree, climate_scenario, rs, snow_melt, TB_start, tol, istep, max_iter, point_crs=point_crs)
         result_data_100 = koella_standardVo(self, 
             P_low_1h,
             P_high_1h,
@@ -414,7 +425,7 @@ def koella(self,
             P_high_24h,
             rp_low,
             rp_high,  
-            100, Vo20, Lg, E, glacier_area, koella_id, project_easting, project_northing, cc_degree, climate_scenario, rs, snow_melt, TB_start, tol, istep, max_iter)
+            100, Vo20, Lg, E, glacier_area, koella_id, project_easting, project_northing, cc_degree, climate_scenario, rs, snow_melt, TB_start, tol, istep, max_iter, point_crs=point_crs)
         hq = loglog_interp_targets(20, result_data_20['HQ'], 100, result_data_100['HQ'])
         result_data = {
             "HQ": hq[int(x)],
@@ -503,7 +514,8 @@ def koella_standardVo(self,
     TB_start=10,            # Start value for TB [min]
     tol=1,                  # Convergence tolerance [mm]
     istep=.1,                # Step size for TB [min]
-    max_iter=100000            # Max. iterations
+    max_iter=100000,           # Max. iterations
+    *, point_crs="EPSG:2056",
 ):
     # Map climate scenario to cc_degree if not explicitly set
     scenario_to_degree = {
@@ -522,7 +534,7 @@ def koella_standardVo(self,
     cc_factor = 0.0
     try:
         if project_easting is not None and project_northing is not None:
-            lon, lat = _project_to_wgs84(project_easting, project_northing)
+            lon, lat = _project_to_wgs84(project_easting, project_northing, point_crs)
             #cc_factor = _load_cc_factor(lon, lat, cc_degree)
             cc_factor = _load_cc_factor_simple(cc_degree)
     except Exception:
@@ -641,6 +653,26 @@ def koella_standardVo(self,
         "i_korrigiert": i_corrected,
     }
 
+def _read_global_clark_isozones(project_id: str, user_id: int) -> tuple[np.ndarray, float]:
+    path = global_geodata_dir(user_id, project_id) / "isozones_cog.tif"
+    with rasterio.open(path) as raster:
+        if not raster.crs or not raster.crs.is_projected or raster.crs.linear_units_factor[1] != 1:
+            raise ValueError("Global isozones require a projected CRS in metres")
+        affine = raster.transform
+        area_m2 = abs(affine.a * affine.e - affine.b * affine.d)
+        if not np.isfinite(area_m2) or area_m2 <= 0:
+            raise ValueError("Global isozones have an invalid raster cell area")
+        zones = raster.read(1, masked=True)
+
+    values = np.asarray(zones)
+    valid = ~np.ma.getmaskarray(zones) & np.isfinite(values) & (values > 0)
+    if not valid.any():
+        raise ValueError("Global raster has no valid isozones")
+    if np.any(values[valid] != np.floor(values[valid])):
+        raise ValueError("Global isozones must have integer zone labels")
+    return np.where(valid, values, np.int32(-1)), area_m2
+
+
 @app.task(name="clark-wsl", bind=True)
 def clark_wsl_modified(self,
     P_low_1h,
@@ -661,7 +693,8 @@ def clark_wsl_modified(self,
     climate_scenario: str = "current",  # Climate scenario: "current", "1_5_degree", "2_degree", "3_degree", "4_degree"
     intensity_fn=None,         # Precipitation intensity function: i(x, Tc) in mm/h
     dt=10,                     # Time step [min]
-    pixel_area_m2=25           # Cell area [m²] (e.g. 5x5 m)
+    pixel_area_m2=25,          # Legacy Swiss cell area [m²]
+    *, point_crs="EPSG:2056",
 ):
     # Map climate scenario to cc_degree if not explicitly set
     scenario_to_degree = {
@@ -680,7 +713,7 @@ def clark_wsl_modified(self,
     cc_factor = 0.0
     try:
         if project_easting is not None and project_northing is not None:
-            lon, lat = _project_to_wgs84(project_easting, project_northing)
+            lon, lat = _project_to_wgs84(project_easting, project_northing, point_crs)
             #cc_factor = _load_cc_factor(lon, lat, cc_degree)
             cc_factor = _load_cc_factor_simple(cc_degree)
     except Exception:
@@ -695,10 +728,12 @@ def clark_wsl_modified(self,
         cc_factor
     )
     
-    # read the isozone_raster
-    isozone = f"data/{user_id}/{project_id}/isozones_cog.tif"
-    grid = Grid.from_raster(isozone)
-    isozone_raster = grid.read_raster(isozone)
+    if point_crs == "EPSG:4326":
+        isozone_raster, pixel_area_m2 = _read_global_clark_isozones(project_id, user_id)
+    else:
+        isozone = f"data/{user_id}/{project_id}/isozones_cog.tif"
+        grid = Grid.from_raster(isozone)
+        isozone_raster = grid.read_raster(isozone)
 
     fractions = fractions_dict
 
@@ -886,9 +921,13 @@ def _load_cc_factor_simple(degree: float = 2.0) -> float:
     else:
         return 0.0
 
-def _project_to_wgs84(easting: float, northing: float) -> Tuple[float, float]:
-    """Convert EPSG:2056 easting/northing to lon/lat (EPSG:4326)."""
-    transformer = pyproj.Transformer.from_crs("EPSG:2056", "EPSG:4326", always_xy=True)
+def _project_to_wgs84(
+    easting: float, northing: float, point_crs: str = "EPSG:2056"
+) -> Tuple[float, float]:
+    """Read longitude/latitude from a WGS84 or LV95 project point."""
+    if point_crs == "EPSG:4326":
+        return easting, northing
+    transformer = pyproj.Transformer.from_crs(point_crs, "EPSG:4326", always_xy=True)
     lon, lat = transformer.transform(easting, northing)
     return lon, lat
 
@@ -1107,8 +1146,16 @@ def _delta_h_within_catchment(grid, dem, catch) -> float:
 
 
 @app.task(name="prepare_discharge_hydroparameters", bind=True)
-def prepare_discharge_hydroparameters(self, projectId: str, userId: int, northing: float, easting: float, a_crit = 3000, v_gerinne = 1.5):
+def prepare_discharge_hydroparameters(
+    self, projectId: str, userId: int, northing: float, easting: float,
+    a_crit=3000, v_gerinne=1.5, *, point_crs="EPSG:2056",
+):
     try:
+        if point_crs == "EPSG:4326":
+            # The existing task takes the x coordinate first despite its parameter names.
+            return _prepare_global_geodata(self, projectId, userId, northing, easting, a_crit, v_gerinne)
+        if point_crs != "EPSG:2056":
+            raise ValueError(f"Unsupported project point CRS: {point_crs}")
         return _prepare_discharge_hydroparameters_impl(
             self, projectId, userId, northing, easting, a_crit, v_gerinne
         )
@@ -1129,7 +1176,7 @@ def _prepare_discharge_hydroparameters_impl(self, projectId: str, userId: int, n
     # ----------------------
 
     dem_file = 'data/dem.tif'
-    dirmap = (1, 2, 3, 4, 5, 6, 7, 8)
+    dirmap = D8_DIRECTIONS
     
     # Optimized: Use rasterio directly for windowed reading (faster than Grid.from_raster + read_raster)
     # This avoids opening the full raster file before reading the window
@@ -1270,9 +1317,9 @@ def _prepare_discharge_hydroparameters_impl(self, projectId: str, userId: int, n
     
 
     # Delineate the catchment
-    x_snap, y_snap = grid2.snap_to_mask(acc > a_crit, (northing, easting))
-    catch = grid2.catchment(x=x_snap, y=y_snap, fdir=fdir, dirmap=dirmap, 
-                        xytype='coordinate')
+    x_snap, y_snap, catch = delineate_catchment(
+        grid2, fdir, acc > a_crit, northing, easting, dirmap
+    )
           
     # Clip the bounding box to the catchment
     grid2.clip_to(catch)
@@ -1334,151 +1381,12 @@ def _prepare_discharge_hydroparameters_impl(self, projectId: str, userId: int, n
     del forests, catchment_forests, shapes, catchment_polygon, forest_types
     gc.collect()
 
-    # calculate "Hindernislayer".
-    
-    self.update_state(state='PROGRESS',
-                meta={'text': 'Calculating obstacle layer', 'progress' : 80})
-    acc_view = grid2.view(acc)
-    obstacle_grid = acc_view.copy()
-    
-    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage < 1,slope_percentage>-100), forests_raster==1), 3000,obstacle_grid)
-    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage < 1,slope_percentage>-100), forests_raster==0), 1500,obstacle_grid)
-    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 1,slope_percentage<5), forests_raster==1), 1500, obstacle_grid)
-    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 1,slope_percentage<5), forests_raster==0), 750, obstacle_grid)
-    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 5,slope_percentage<10), forests_raster==1), 750, obstacle_grid)
-    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 5,slope_percentage<10), forests_raster==0), 375, obstacle_grid)
-    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 10,slope_percentage<20), forests_raster==1), 500, obstacle_grid)
-    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 10,slope_percentage<20), forests_raster==0), 250, obstacle_grid)
-    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 20,slope_percentage<40), forests_raster==1), 375, obstacle_grid)
-    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 20,slope_percentage<40), forests_raster==0), 188, obstacle_grid)
-    obstacle_grid = np.where(np.logical_and(slope_percentage >= 40, forests_raster==1), 300, obstacle_grid)
-    obstacle_grid = np.where(np.logical_and(slope_percentage >= 40, forests_raster==0), 150, obstacle_grid)
-    obstacle_grid = np.where(acc_view>a_crit, 100, obstacle_grid)
-
-    obstacle_raster = Raster(obstacle_grid, viewfinder=grid2.viewfinder)
-
-    # Free obstacle layer intermediates
-    del slope_percentage, forests_raster, acc_view, obstacle_grid
-    gc.collect()
-
-    # Compute maximum distance to outlet
-    
-    self.update_state(state='PROGRESS',
-                meta={'text': 'Calculate distance', 'progress' : 85})
-    dist = grid2.distance_to_outlet(x=x_snap, y=y_snap, fdir=fdir, xytype='coordinate', mask=grid2.mask, dirmap=dirmap)
-    dist *= cell_size
-    dist[~np.isfinite(dist)] = -1000000
-    dist_max = np.nanmax(dist)
-
-    dist = grid2.distance_to_outlet(x=x_snap, y=y_snap, fdir=fdir, xytype='coordinate', mask=grid2.mask, dirmap=dirmap, weights=obstacle_raster)
-
-    # Free obstacle raster and accumulation — no longer needed
-    del obstacle_raster, acc
-    gc.collect()
-
-    dist *= cell_size
-    dist[~np.isfinite(dist)] = -1000000
-    dist[dist <= 0] = -1000000
-    
-    # Save raw time values before discretization
-    raw_time_values = dist.astype(np.float32, copy=True)
-    raw_time_values[raw_time_values == -1000000] = np.nan
-    raw_time_values /= (v_gerinne * 60 * 100)
-    
-    # Discretize into time classes for isozones.
-    # Keep this as expression assignment to preserve pysheds-compatible dtype/nodata handling.
-    dist = np.floor(((dist) / (v_gerinne * 60 * 100)) / 10) + 1
-
-    dist[dist<=0] = None
-
-
-    # writing cloud optimized geotiff
-    
-    self.update_state(state='PROGRESS',
-                meta={'text': 'Writing isozone file', 'progress' : 90})
-    # Defining the output COG filename
-    if not os.path.exists(f"data/{userId}"):
-        os.makedirs(f"data/{userId}")
-
-    if not os.path.exists(f"data/{userId}/{projectId}"):
-        os.makedirs(f"data/{userId}/{projectId}")
-
-    cog_filename = f"data/{userId}/{projectId}/isozones_cog.tif"
-
-    src_profile = dict(
-        driver="GTiff",
-        dtype="int"
+    project_dir = Path("data") / str(userId) / projectId
+    project_dir.mkdir(parents=True, exist_ok=True)
+    dist_max = _write_travel_time_rasters(
+        self, grid2, fdir, acc, slope_percentage, forests_raster, dirmap,
+        x_snap, y_snap, a_crit, cell_size, v_gerinne, project_dir,
     )
-
-    target_view = dist.viewfinder
-    small_view2 = View.view(dist, target_view)
-
-    height, width = small_view2.shape
-    default_profile = {
-        'driver' : 'GTiff',
-        'blockxsize' : 256,
-        'blockysize' : 256,
-        'count': 1
-    }
-    profile = default_profile
-    profile_updates = {
-        'crs' : dist.crs.srs,
-        'transform' : dist.affine,
-        'dtype' : dist.dtype.name,
-        'nodata' : 0,
-        'height' : height,
-        'width' : width
-    }
-    profile.update(profile_updates)
-
-    with MemoryFile() as memfile:
-        # Opening an empty MemoryFile for in memory operation - faster
-        with memfile.open(**profile) as mem:
-            # Writing the array values to MemoryFile using the rasterio.io module
-            # https://rasterio.readthedocs.io/en/stable/api/rasterio.io.html
-            mem.write(np.asarray(dist), 1)
-
-            dst_profile = cog_profiles.get("deflate")
-
-            # Creating destination COG
-            cog_translate(
-                mem,
-                cog_filename,
-                dst_profile,
-                use_cog_driver=True,
-                in_memory=False
-            )
-
-    # Save raw time values as TIF
-    self.update_state(state='PROGRESS',
-                meta={'text': 'Writing time values file', 'progress' : 91})
-    
-    # Define the output filename for raw time values
-    raw_time_filename = f"data/{userId}/{projectId}/time_values.tif"
-    
-    # Profile for raw time values (float data type)
-    raw_time_profile = default_profile.copy()
-    raw_time_profile_updates = {
-        'crs' : dist.crs.srs,
-        'transform' : dist.affine,
-        'dtype' : 'float32',
-        'nodata' : np.nan,
-        'height' : height,
-        'width' : width
-    }
-    raw_time_profile.update(raw_time_profile_updates)
-    
-    with MemoryFile() as memfile:
-        with memfile.open(**raw_time_profile) as mem:
-            mem.write(np.asarray(raw_time_values, dtype=np.float32), 1)
-            
-            # Save as regular GeoTIFF (not COG for raw values)
-            with rasterio.open(raw_time_filename, 'w', **raw_time_profile) as dst:
-                dst.write(np.asarray(raw_time_values, dtype=np.float32), 1)
-
-    # Free raster data after writing — only scalar results needed from here
-    del dist, raw_time_values, small_view2, fdir
-    gc.collect()
 
     self.update_state(state='PROGRESS',
                 meta={'text': 'Polygonize catchment', 'progress' : 92})
@@ -1493,7 +1401,7 @@ def _prepare_discharge_hydroparameters_impl(self, projectId: str, userId: int, n
     }
 
     # Write shapefile
-    
+
     self.update_state(state='PROGRESS',
                 meta={'text': 'Creating geometry', 'progress' : 95})
     with fiona.open(f"data/{userId}/{projectId}/catchment.geojson", 'w',
@@ -1514,13 +1422,13 @@ def _prepare_discharge_hydroparameters_impl(self, projectId: str, userId: int, n
 
 
     self.update_state(state='PROGRESS',
-            meta={'text': 'Save to database', 'progress' : 99})    
+            meta={'text': 'Save to database', 'progress' : 99})
 
     prisma = None
     try:
         # Use retry logic to handle concurrent connection attempts
         prisma = connect_prisma_with_retry()
-        
+
         updatedProject = prisma.project.update(
             where = {
                 'id' :  projectId
@@ -1543,7 +1451,7 @@ def _prepare_discharge_hydroparameters_impl(self, projectId: str, userId: int, n
                 prisma.disconnect(5)
             except:
                 pass
-    
+
     # Clean up temp files to avoid disk accumulation
     try:
         if os.path.exists(temp_dem_path):
@@ -1552,10 +1460,10 @@ def _prepare_discharge_hydroparameters_impl(self, projectId: str, userId: int, n
             os.remove(temp_fdir_path)
     except Exception:
         pass  # Non-critical cleanup failure
-    
+
     self.update_state(state='PROGRESS',
                 meta={'text': 'Finish', 'progress' : 100})
-    
+
     # Optional compatibility mode:
     # some environments may still require a full worker recycle after this task.
     # Disabled by default to avoid restart churn between requests.
@@ -1579,3 +1487,224 @@ def cumulative_length(geojson_featurecollection):
     return total_length
 
 
+
+
+def _write_travel_time_rasters(
+    self, grid2, fdir, acc, slope_percentage, forests_raster, dirmap,
+    x_snap, y_snap, a_crit, cell_size, v_gerinne, project_dir: Path,
+):
+    # calculate "Hindernislayer".
+
+    self.update_state(state='PROGRESS',
+                meta={'text': 'Calculating obstacle layer', 'progress' : 80})
+    acc_view = grid2.view(acc)
+    obstacle_grid = acc_view.copy()
+
+    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage < 1,slope_percentage>-100), forests_raster==1), 3000,obstacle_grid)
+    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage < 1,slope_percentage>-100), forests_raster==0), 1500,obstacle_grid)
+    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 1,slope_percentage<5), forests_raster==1), 1500, obstacle_grid)
+    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 1,slope_percentage<5), forests_raster==0), 750, obstacle_grid)
+    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 5,slope_percentage<10), forests_raster==1), 750, obstacle_grid)
+    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 5,slope_percentage<10), forests_raster==0), 375, obstacle_grid)
+    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 10,slope_percentage<20), forests_raster==1), 500, obstacle_grid)
+    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 10,slope_percentage<20), forests_raster==0), 250, obstacle_grid)
+    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 20,slope_percentage<40), forests_raster==1), 375, obstacle_grid)
+    obstacle_grid = np.where(np.logical_and(np.logical_and(slope_percentage >= 20,slope_percentage<40), forests_raster==0), 188, obstacle_grid)
+    obstacle_grid = np.where(np.logical_and(slope_percentage >= 40, forests_raster==1), 300, obstacle_grid)
+    obstacle_grid = np.where(np.logical_and(slope_percentage >= 40, forests_raster==0), 150, obstacle_grid)
+    obstacle_grid = np.where(acc_view>a_crit, 100, obstacle_grid)
+
+    # PySheds reads eight neighbors even when the snapped outlet is on the cropped rim.
+    clipped_fdir = grid2.view(fdir)
+    padded_shape = (grid2.shape[0] + 2, grid2.shape[1] + 2)
+    rim_view = ViewFinder(
+        affine=grid2.affine * rasterio.Affine.translation(-1, -1),
+        shape=padded_shape, crs=grid2.crs, nodata=0,
+    )
+    routing_grid = Grid(viewfinder=rim_view)
+    padded_fdir = Raster(np.pad(np.asarray(clipped_fdir), 1), viewfinder=rim_view)
+    obstacle_raster = Raster(np.pad(np.asarray(obstacle_grid), 1), viewfinder=rim_view)
+
+    # Free obstacle layer intermediates
+    del slope_percentage, forests_raster, acc_view, obstacle_grid
+    gc.collect()
+
+    # Compute maximum distance to outlet
+
+    self.update_state(state='PROGRESS',
+                meta={'text': 'Calculate distance', 'progress' : 85})
+    dist = grid2.view(routing_grid.distance_to_outlet(
+        x=x_snap, y=y_snap, fdir=padded_fdir, xytype='coordinate', dirmap=dirmap
+    ))
+    dist *= cell_size
+    dist[~np.isfinite(dist)] = -1000000
+    dist_max = np.nanmax(dist)
+
+    dist = grid2.view(routing_grid.distance_to_outlet(
+        x=x_snap, y=y_snap, fdir=padded_fdir, xytype='coordinate',
+        dirmap=dirmap, weights=obstacle_raster,
+    ))
+
+    # Free obstacle raster and accumulation — no longer needed
+    del obstacle_raster, acc
+    gc.collect()
+
+    dist *= cell_size
+    dist[~np.isfinite(dist)] = -1000000
+    dist[dist <= 0] = -1000000
+
+    # Save raw time values before discretization
+    raw_time_values = dist.astype(np.float32, copy=True)
+    raw_time_values[raw_time_values == -1000000] = np.nan
+    raw_time_values /= (v_gerinne * 60 * 100)
+
+    # Discretize into time classes for isozones.
+    # Keep this as expression assignment to preserve pysheds-compatible dtype/nodata handling.
+    dist = np.floor(((dist) / (v_gerinne * 60 * 100)) / 10) + 1
+
+    dist[dist<=0] = None
+
+
+    # writing cloud optimized geotiff
+
+    self.update_state(state='PROGRESS',
+                meta={'text': 'Writing isozone file', 'progress' : 90})
+    cog_filename = project_dir / "isozones_cog.tif"
+
+    target_view = dist.viewfinder
+    small_view2 = View.view(dist, target_view)
+
+    height, width = small_view2.shape
+    default_profile = {
+        'driver' : 'GTiff',
+        'blockxsize' : 256,
+        'blockysize' : 256,
+        'count': 1
+    }
+    profile = default_profile
+    profile_updates = {
+        'crs' : dist.crs.srs,
+        'transform' : dist.affine,
+        'dtype' : dist.dtype.name,
+        'nodata' : 0,
+        'height' : height,
+        'width' : width
+    }
+    profile.update(profile_updates)
+
+    with MemoryFile() as memfile:
+        with memfile.open(**profile) as writer:
+            writer.write(np.asarray(dist), 1)
+        with memfile.open() as source:
+            cog_translate(
+                source, str(cog_filename), cog_profiles.get("deflate"),
+                use_cog_driver=True, in_memory=False,
+            )
+
+    # Save raw time values as TIF
+    self.update_state(state='PROGRESS',
+                meta={'text': 'Writing time values file', 'progress' : 91})
+
+    # Define the output filename for raw time values
+    raw_time_filename = project_dir / "time_values.tif"
+
+    # Profile for raw time values (float data type)
+    raw_time_profile = default_profile.copy()
+    raw_time_profile_updates = {
+        'crs' : dist.crs.srs,
+        'transform' : dist.affine,
+        'dtype' : 'float32',
+        'nodata' : np.nan,
+        'height' : height,
+        'width' : width
+    }
+    raw_time_profile.update(raw_time_profile_updates)
+
+    with MemoryFile() as memfile:
+        with memfile.open(**raw_time_profile) as mem:
+            mem.write(np.asarray(raw_time_values, dtype=np.float32), 1)
+
+            # Save as regular GeoTIFF (not COG for raw values)
+            with rasterio.open(raw_time_filename, 'w', **raw_time_profile) as dst:
+                dst.write(np.asarray(raw_time_values, dtype=np.float32), 1)
+    return dist_max
+
+
+def _prepare_global_geodata(self, project_id, user_id, longitude, latitude, a_crit, v_gerinne):
+    target = global_geodata_dir(user_id, project_id)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    self.update_state(state="PROGRESS", meta={"text": "Downloading DEM", "progress": 10})
+    with TemporaryDirectory(prefix=".geodata-", dir=target.parent) as directory:
+        work = Path(directory)
+        result = work / "result"
+        result.mkdir()
+        contributing_area_m2 = a_crit * 5**2
+        terrain = build_online_terrain(
+            longitude, latitude, result, contributing_area_m2=contributing_area_m2
+        )
+        write_online_terrain(terrain, result)
+        catchment_path = result / "catchment.geojson"
+        catchment = json.loads(catchment_path.read_text())
+        catchment["source_point"] = {
+            "easting": longitude, "northing": latitude, "crs": "EPSG:4326",
+        }
+        catchment["snapped_outlet"] = [terrain.metrics["outlet_lon"], terrain.metrics["outlet_lat"]]
+        catchment_geojson = json.dumps(catchment)
+        catchment_path.write_text(catchment_geojson)
+
+        grid = terrain.grid
+        grid.clip_to(terrain.catchment)
+        branches = grid.extract_river_network(
+            terrain.fdir, terrain.channels & terrain.catchment, dirmap=D8_DIRECTIONS
+        )
+        branch_length = cumulative_length(branches)
+        for feature in branches["features"]:
+            feature["geometry"] = transform_geom(terrain.crs, "EPSG:4326", feature["geometry"])
+        branches_geojson = json.dumps(branches)
+        (result / "branches.geojson").write_text(branches_geojson)
+
+        self.update_state(state="PROGRESS", meta={"text": "Aligning land cover", "progress": 70})
+        bounds = ops.unary_union([shape(feature["geometry"]) for feature in catchment["features"]]).bounds
+        mask = np.asarray(grid.view(terrain.catchment, dtype=np.uint8), dtype=bool)
+        cover = load_geodata_worldcover(bounds, mask, grid.affine, terrain.crs, target, result)
+        slope = grid.cell_slopes(
+            fdir=terrain.fdir, dirmap=D8_DIRECTIONS, dem=terrain.dem, nodata=0
+        )
+        _write_travel_time_rasters(
+            self, grid, terrain.fdir, terrain.accumulation, slope * 100, cover == 10,
+            D8_DIRECTIONS, terrain.outlet_x, terrain.outlet_y,
+            contributing_area_m2 / terrain.metrics["cell_area_m2"],
+            terrain.metrics["cell_size_m"], v_gerinne, result,
+        )
+
+        previous = work / "previous"
+        prisma = connect_prisma_with_retry()
+        try:
+            if target.exists():
+                target.rename(previous)
+            try:
+                result.rename(target)
+                prisma.project.update(
+                    where={"id": project_id, "userId": user_id},
+                    data={
+                        "isozones_running": False,
+                        "catchment_geojson": catchment_geojson,
+                        "branches_geojson": branches_geojson,
+                        "channel_length": terrain.metrics["channel_length_m"],
+                        "catchment_area": terrain.metrics["catchment_area_km2"],
+                        "cummulative_channel_length": branch_length,
+                        "delta_h": terrain.metrics["delta_h_m"],
+                    },
+                )
+            except Exception:
+                if target.exists():
+                    target.rename(result)
+                if previous.exists():
+                    previous.rename(target)
+                raise
+        finally:
+            try:
+                prisma.disconnect(5)
+            except Exception:
+                pass
+        return {**terrain.metrics, "terrain_crs": terrain.crs.to_string()}

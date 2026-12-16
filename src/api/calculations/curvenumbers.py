@@ -25,6 +25,20 @@ from shapely import ops
 from prisma import Prisma
 from calculations.calculations import app
 
+ESA_WORLDCOVER_CLASSES = {
+    10: "Tree cover",
+    20: "Shrubland",
+    30: "Grassland",
+    40: "Cropland",
+    50: "Built-up",
+    60: "Bare / sparse vegetation",
+    70: "Snow and ice",
+    80: "Permanent water bodies",
+    90: "Herbaceous wetland",
+    95: "Mangroves",
+    100: "Moss and lichen",
+}
+
 @app.task(name="get_curve_numbers", bind=True)
 def get_curve_numbers(self, projectId: str, userId: int, soil_data_source: str = "bek", own_soil: bool = True  ):
     """
@@ -167,7 +181,7 @@ def get_curve_numbers(self, projectId: str, userId: int, soil_data_source: str =
     return {"status": "success", "file": output_file}
 
 
-def load_local_esa_worldcover(bbox):
+def load_local_esa_worldcover(bbox, *, mask_nodata=False):
     """
     Load land cover data from local ESA WorldCover 2021 VRT file.
     Simplified version that doesn't create temporary files.
@@ -199,33 +213,24 @@ def load_local_esa_worldcover(bbox):
         
         # Use rasterio to read from VRT file with the buffered bbox
         with rasterio.open(vrt_file_path) as src:
+            if mask_nodata and src.crs != rasterio.crs.CRS.from_epsg(4326):
+                raise ValueError("ESA WorldCover must use EPSG:4326")
             # Read the data for the specified bbox
             window = rasterio.windows.from_bounds(
                 extent_esa[0], extent_esa[1], extent_esa[2], extent_esa[3], 
                 src.transform
             )
+            window = window.intersection(rasterio.windows.Window(0, 0, src.width, src.height))
+            if mask_nodata:
+                window = window.round_offsets().round_lengths()
             
             # Read the data
-            data = src.read(1, window=window)
+            data = src.read(1, window=window, masked=mask_nodata)
+            if mask_nodata:
+                data = data.filled(0)
             
             # Get the transform for the window
             window_transform = rasterio.windows.transform(window, src.transform)
-            
-            # ESA WorldCover 2021 classification values (raw values, not curve numbers)
-            # Curve numbers will be calculated using lookup tables
-            worldcover_classes = {
-                10: "Tree cover",
-                20: "Shrubland", 
-                30: "Grassland",
-                40: "Cropland",
-                50: "Built-up",
-                60: "Bare / sparse vegetation",
-                70: "Snow and ice",
-                80: "Permanent water bodies",
-                90: "Herbaceous wetland",
-                95: "Mangroves",
-                100: "Moss and lichen"
-            }
             
             print(f"Successfully loaded ESA WorldCover 2021 data for bbox: {bbox}")
             print(f"Data shape: {data.shape}")
@@ -236,7 +241,7 @@ def load_local_esa_worldcover(bbox):
                 'data': data,
                 'transform': window_transform,
                 'crs': src.crs,
-                'classification': worldcover_classes,
+                'classification': ESA_WORLDCOVER_CLASSES.copy(),
                 'bbox': bbox,
                 'vrt_file': vrt_file_path,
                 'resolution': 10,  # meters
@@ -247,7 +252,7 @@ def load_local_esa_worldcover(bbox):
         print(f"Error reading ESA WorldCover 2021 VRT file: {e}")
 
 
-def load_local_hysogs_soil_data(bbox):
+def load_local_hysogs_soil_data(bbox, *, mask_nodata=False):
     """
     Load soil data from local Global Hydrologic Soil Groups (HYSOGs250m) GeoTIFF.
     Simplified version that doesn't create temporary files.
@@ -287,11 +292,17 @@ def load_local_hysogs_soil_data(bbox):
         try:
             window = window.intersection(full_window)
         except Exception:
+            if mask_nodata:
+                raise ValueError("HYSOGs does not cover the project area")
             # If intersection fails, fallback to full window
             window = full_window
+        if mask_nodata:
+            window = window.round_offsets().round_lengths()
         
         # Read data in the window
-        data = src.read(1, window=window)
+        data = src.read(1, window=window, masked=mask_nodata)
+        if mask_nodata:
+            data = data.filled(0)
         window_transform = rasterio.windows.transform(window, src.transform)
         
     # HYSOGs250m classification values and their HSG equivalents
@@ -1072,6 +1083,37 @@ def apply_qgis_plugin_curve_number_calculation_simplified(curve_number_raster, l
         soil_reprojected = None
     
     return curve_number_raster, landcover_reprojected, soil_reprojected
+
+
+def global_curve_numbers(bounds, grid, catchment_mask, cover=None):
+    """Apply the existing lookup on a projected catchment's routing grid.
+
+    `cover` is WorldCover already aligned to `grid`; without it the local VRT is read.
+    """
+    def align(source):
+        return reproject_raster_data_to_target(
+            source["data"], source["transform"], source["crs"], grid.shape, grid.transform, grid.crs
+        )
+
+    if cover is None:
+        land_cover = load_local_esa_worldcover(bounds, mask_nodata=True)
+        if land_cover is None:
+            raise ValueError("Global NAM requires ESA WorldCover data")
+        cover = align(land_cover)
+    hsg = align(load_local_hysogs_soil_data(bounds, mask_nodata=True))
+    # Dual groups A/D, B/D, C/D, D/D (11-14) use D, the undrained group (decision 2026-12-16).
+    hsg[np.isin(hsg, (11, 12, 13, 14))] = 4
+    pairs = np.unique(np.column_stack((cover[catchment_mask], hsg[catchment_mask])), axis=0)
+    lookup = create_curve_number_lookup_table()
+    numbers = np.full(grid.shape, np.nan, dtype=np.float32)
+    for lc, group in pairs:
+        key = f"{lc}_{group}"
+        if key not in lookup:
+            raise ValueError(
+                f"Global NAM has no Curve Number for WorldCover {lc} / HYSOGs {group}"
+            )
+        numbers[catchment_mask & (cover == lc) & (hsg == group)] = lookup[key]
+    return numbers
 
 
 def create_curve_number_lookup_table():

@@ -1,5 +1,6 @@
 aiofiles==24.1.0
 celery==5.5.3
+elevation==2.1.0
 fastapi==0.116.1
 flower==2.0.1
 pytest==8.4.2
