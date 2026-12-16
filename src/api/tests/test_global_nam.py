@@ -8,6 +8,7 @@ import pytest
 import rasterio
 
 from calculations import discharge
+from calculations import curvenumbers
 from calculations import nam
 from routers import discharge as routes
 from tests.test_online_terrain import synthetic_terrain
@@ -97,7 +98,7 @@ def test_global_nam_dispatch_without_swiss_prerequisites(nam_project, monkeypatc
 
 @pytest.mark.parametrize("problem,message", [
     ("missing_soil", "HYSOGs"),
-    ("dual_soil", "HYSOGs 12"),
+    ("nodata_soil", "HYSOGs 0"),
     ("own_soil", "requires HYSOGs"),
     ("missing_time", "travel times"),
     ("old_geodata", "snapped NAM outlet"),
@@ -105,7 +106,7 @@ def test_global_nam_dispatch_without_swiss_prerequisites(nam_project, monkeypatc
 def test_global_nam_incomplete_inputs_block_both_paths(nam_project, monkeypatch, problem, message):
     client, project, _ = nam_project
     if problem != "missing_soil":
-        write_soil(12 if problem == "dual_soil" else 2)
+        write_soil(255 if problem == "nodata_soil" else 2)
     if problem == "own_soil":
         project.NAM[0].use_own_soil_data = True
     if problem == "missing_time":
@@ -122,6 +123,31 @@ def test_global_nam_incomplete_inputs_block_both_paths(nam_project, monkeypatch,
         assert response.status_code == 409
         assert message in response.json()["detail"]
     dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [11, 12, 13, 14])
+def test_global_nam_uses_group_d_for_dual_soil(nam_project, code):
+    _, project, _ = nam_project
+    write_soil(code)
+    inputs = nam.load_global_nam_inputs(
+        project.id, project.userId, project.Point.easting, project.Point.northing,
+    )
+    assert set(inputs.curve_numbers[np.isfinite(inputs.curve_numbers)]) == {79}  # Tree cover + HSG D
+
+
+def test_swiss_soil_fallback_ignores_installed_hysogs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("data").mkdir()
+    with rasterio.open(  # HSG C over Bern
+        "data/HYSOGs250m.tif", "w", driver="GTiff", count=1, height=48, width=48,
+        dtype="uint8", crs="EPSG:4326", nodata=255,
+        transform=rasterio.transform.from_origin(7.39, 46.99, 1 / 480, 1 / 480),
+    ) as soil:
+        soil.write(np.full(soil.shape, 3, dtype="uint8"), 1)
+    unknown = np.zeros((4, 4), dtype="uint8")
+    grid = rasterio.transform.from_origin(2600000, 1200000, 10, 10)
+    result = curvenumbers.apply_hysogs_fallback(unknown.copy(), unknown == 0, unknown.shape, grid)
+    assert not result.any()
 
 
 def test_global_nam_uses_cached_online_worldcover(nam_project):
