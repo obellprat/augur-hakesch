@@ -252,19 +252,15 @@ def load_local_esa_worldcover(bbox, *, mask_nodata=False):
         print(f"Error reading ESA WorldCover 2021 VRT file: {e}")
 
 
-def load_local_hysogs_soil_data(bbox, *, mask_nodata=False, global_nam=False):
+def load_local_hysogs_soil_data(bbox, *, mask_nodata=False):
     """
     Load soil data from local Global Hydrologic Soil Groups (HYSOGs250m) GeoTIFF.
     Simplified version that doesn't create temporary files.
     The local dataset is expected at `./data/HYSOGs250m.tif` in EPSG:4326.
-    Only Global NAM.BE reads it (`global_nam=True`).
     """
     # Path to local HYSOGs250m GeoTIFF
     local_tif_path = "./data/HYSOGs250m.tif"
-
-    if not global_nam:
-        # Swiss NAM.BE keeps the results it had before HYSOGs was installed (decision 2026-12-16).
-        raise FileNotFoundError("HYSOGs250m is used only for Global NAM.BE")
+    
     if not os.path.exists(local_tif_path):
         raise FileNotFoundError(f"Local HYSOGs250m GeoTIFF not found at {local_tif_path}")
     
@@ -1104,7 +1100,7 @@ def global_curve_numbers(bounds, grid, catchment_mask, cover=None):
         if land_cover is None:
             raise ValueError("Global NAM requires ESA WorldCover data")
         cover = align(land_cover)
-    hsg = align(load_local_hysogs_soil_data(bounds, mask_nodata=True, global_nam=True))
+    hsg = align(load_local_hysogs_soil_data(bounds, mask_nodata=True))
     # Dual groups A/D, B/D, C/D, D/D (11-14) use D, the undrained group (decision 2026-12-16).
     hsg[np.isin(hsg, (11, 12, 13, 14))] = 4
     pairs = np.unique(np.column_stack((cover[catchment_mask], hsg[catchment_mask])), axis=0)

@@ -135,19 +135,20 @@ def test_global_nam_uses_group_d_for_dual_soil(nam_project, code):
     assert set(inputs.curve_numbers[np.isfinite(inputs.curve_numbers)]) == {79}  # Tree cover + HSG D
 
 
-def test_swiss_soil_fallback_ignores_installed_hysogs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("code,hsg", [(3, 3), (13, 4)])  # classes HYSOGs has over Bern
+def test_swiss_soil_fallback_uses_installed_hysogs(tmp_path, monkeypatch, code, hsg):
     monkeypatch.chdir(tmp_path)
     Path("data").mkdir()
-    with rasterio.open(  # HSG C over Bern
+    with rasterio.open(
         "data/HYSOGs250m.tif", "w", driver="GTiff", count=1, height=48, width=48,
         dtype="uint8", crs="EPSG:4326", nodata=255,
         transform=rasterio.transform.from_origin(7.39, 46.99, 1 / 480, 1 / 480),
     ) as soil:
-        soil.write(np.full(soil.shape, 3, dtype="uint8"), 1)
+        soil.write(np.full(soil.shape, code, dtype="uint8"), 1)
     unknown = np.zeros((4, 4), dtype="uint8")
     grid = rasterio.transform.from_origin(2600000, 1200000, 10, 10)
     result = curvenumbers.apply_hysogs_fallback(unknown.copy(), unknown == 0, unknown.shape, grid)
-    assert not result.any()
+    assert (result == hsg).all()
 
 
 def test_global_nam_uses_cached_online_worldcover(nam_project):
