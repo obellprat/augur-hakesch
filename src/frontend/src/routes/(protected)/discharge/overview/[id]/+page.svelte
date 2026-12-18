@@ -40,6 +40,7 @@
 	let northing = $derived(savedNorthing);
 	let easting = $derived(savedEasting);
 	let isGlobal = $derived(data.project.Point.crs === WGS84);
+	let globalBasemap = $state<'osm' | 'opentopomap'>('osm');
 
 	let title = $derived(data.project.title);
 	let description = $derived(data.project.description);
@@ -561,6 +562,13 @@
 			maxZoom: 19
 		});
 		const globalTiles = new OSM({ wrapX: false });
+		const topoTiles = new XYZ({
+			url: 'https://{a-c}.tile.opentopomap.org/{z}/{x}/{y}.png',
+			maxZoom: 17,
+			wrapX: false,
+			attributions:
+				'Map data: &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors, <a href="https://viewfinderpanoramas.org" target="_blank" rel="noopener">SRTM</a> | Map style: &copy; <a href="https://opentopomap.org" target="_blank" rel="noopener">OpenTopoMap</a> (<a href="https://creativecommons.org/licenses/by-sa/3.0/" target="_blank" rel="noopener">CC-BY-SA</a>)'
+		});
 
 		map = new Map({
 			target: 'map',
@@ -573,7 +581,12 @@
 		});
 
 		$effect(() => {
-			backgroundLayer.setSource(isGlobal ? globalTiles : swissTiles);
+			backgroundLayer.setSource(
+				isGlobal ? (globalBasemap === 'opentopomap' ? topoTiles : globalTiles) : swissTiles
+			);
+		});
+
+		$effect(() => {
 			const center = [savedEasting, savedNorthing];
 			map.setView(new View({
 				projection: isGlobal ? 'EPSG:3857' : LV95,
@@ -1124,6 +1137,18 @@
 							/>
 							<span class="text-muted">({$_('page.discharge.overview.changePoutPoint')})</span>
 						</div>
+						{#if isGlobal}
+							<div class="mb-2">
+								<select
+									class="form-select form-select-sm w-auto"
+									aria-label="Basemap"
+									bind:value={globalBasemap}
+								>
+									<option value="osm">OpenStreetMap</option>
+									<option value="opentopomap">OpenTopoMap</option>
+								</select>
+							</div>
+						{/if}
 						<div class="d-flex flex-grow-1" style="height:700px;" id="map"></div>
 					</div>
 				</div>
